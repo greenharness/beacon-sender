@@ -1,5 +1,5 @@
 ---
-status: active
+status: done
 canonical: blue-factory:docs/plans/2026-12-10-beacon-sender-binary.md
 phases: [1, 3]
 branch: fix/bootout-settle
@@ -29,3 +29,8 @@ The grh scratch-HOME proof showed that `launchctl print` can still list the
 service right after `bootout` returns. `unload` now waits up to 10 s for
 launchd to tear it down. A fake launchctl with a lag covers this; the test
 failed on 0.1.0 and passes now.
+
+### Implementation review (v0.1.1)
+
+- implementation-review (opus): round 1 approve-with-changes. Fixed: the high (a Decision-log entry for the fix-forward), the medium (a reinstall test with a fake bootstrap that fails during the lag), and the stale doc line. Delta: approve. Deliberate: `o` names a command Output, as in the rest of the file.
+- backend, lang:rust, unix (sonnet): round 1 approve-with-changes, all low: the doc line, the `Instant` import, a warning when the wait runs out, the reinstall test. Delta: approve.
