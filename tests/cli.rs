@@ -61,15 +61,18 @@ impl Fx {
         self.run(&["install", "--otelcol", otelcol.to_str().unwrap()], envs)
     }
 
+    #[cfg(target_os = "macos")]
     fn settings_path(&self) -> PathBuf {
         self.p("home/.claude/settings.json")
     }
+    #[cfg(target_os = "macos")]
     fn settings(&self) -> serde_json::Value {
         serde_json::from_str(&std::fs::read_to_string(self.settings_path()).unwrap()).unwrap()
     }
     fn state(&self) -> PathBuf {
         self.p("home/.local/state/beacon-sender")
     }
+    #[cfg(target_os = "macos")]
     fn plist(&self) -> PathBuf {
         self.p("home/Library/LaunchAgents/com.greenharness.beacon-sender.plist")
     }
