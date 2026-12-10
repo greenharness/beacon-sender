@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.1.1
+
+- `uninstall` and `install` wait for launchd to tear the agent down after
+  `launchctl bootout`, up to 10 s. Before this, `launchctl print` could
+  still list the service right after bootout. `uninstall` then stopped with
+  "still loaded" and exit 1, and a reinstall's `bootstrap` could fail. This
+  was seen in the grh scratch-HOME proof (blue-factory t74).
+
 ## v0.1.0
 
 First release (blue-factory t74). It is the opt-in route of ADR-0101

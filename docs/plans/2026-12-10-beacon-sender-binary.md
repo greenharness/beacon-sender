@@ -1,8 +1,8 @@
 ---
-status: done
+status: active
 canonical: blue-factory:docs/plans/2026-12-10-beacon-sender-binary.md
-phases: [1]
-branch: feat/sender-v010
+phases: [1, 3]
+branch: fix/bootout-settle
 ticket: blue-factory:blue-factory/t74-beacon-sender-binary
 canonical-plan-id: p-01M9GRHXSS4R8T5NA6FNZZRB7S
 ---
@@ -22,3 +22,10 @@ crate, its CI and its release workflow.
 - lang:rust (sonnet): round 1 approve-with-changes, 7 findings: paths made lossy, u8 code, Display. Deliberate: String errors and the pub surface. Delta approve.
 - unix (sonnet): round 1 approve-with-changes, 6 findings: bootout, `say()`, status exit 1, README rerun note. Delta approve. Carried: curl at 300 s (canonical Decision log).
 - CI fix (Linux clippy: test helpers unused off macOS, now cfg-gated): implementation-review round 1 approve-with-changes, the one low (`e`) deliberate; the profiles carry their Delta approve.
+
+## Phase 3 fix (v0.1.1)
+
+The grh scratch-HOME proof showed that `launchctl print` can still list the
+service right after `bootout` returns. `unload` now waits up to 10 s for
+launchd to tear it down. A fake launchctl with a lag covers this; the test
+failed on 0.1.0 and passes now.

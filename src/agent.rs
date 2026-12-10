@@ -65,8 +65,20 @@ fn service() -> Result<String, String> {
 }
 
 /// Unload the agent if it is loaded; a failure (not loaded) is ignored.
+/// How long launchd may take to tear a service down after `bootout` returns:
+/// `launchctl print` can still show it for a moment (seen 2026-12-10), and a
+/// `bootstrap` in that window fails.
+const SETTLE: Duration = Duration::from_secs(10);
+
+/// Unload the agent if it is loaded, then wait until launchd no longer lists
+/// it, at most `SETTLE`. A failed bootout (not loaded) is ignored; the caller
+/// checks `is_loaded` when it must be gone.
 pub fn unload() -> Result<(), String> {
     let _ = util::run_named("launchctl", &["bootout", &service()?], LAUNCHCTL_LIMIT); // not loaded is fine
+    let deadline = std::time::Instant::now() + SETTLE;
+    while is_loaded() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(250));
+    }
     Ok(())
 }
 
