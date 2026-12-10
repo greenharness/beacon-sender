@@ -11,6 +11,13 @@ pub const REQUEST_CAP: u32 = 2000;
 /// blocks (`block_on_overflow`) and the spool ring is the buffer.
 pub const QUEUE_SIZE: u32 = 100_000;
 
+/// filelog hands the exporter batches of up to 100 entries. With
+/// `block_on_overflow` a batch larger than the whole queue never fits and the
+/// pipeline stalls (seen with queue_size 10 on 0.165.0, 2026-12-10), so the
+/// queue must hold more than one batch, and more than one request.
+const FILELOG_MAX_BATCH: u32 = 100;
+const _: () = assert!(QUEUE_SIZE > FILELOG_MAX_BATCH && QUEUE_SIZE > REQUEST_CAP);
+
 /// The client certificate and key for mTLS.
 #[derive(Debug, Clone)]
 pub struct Tls {
