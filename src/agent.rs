@@ -1,7 +1,7 @@
 //! The launchd agent that keeps the collector running (macOS).
 
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::paths::LABEL;
 use crate::util;
@@ -64,9 +64,28 @@ fn service() -> Result<String, String> {
     Ok(format!("gui/{}/{LABEL}", uid()?))
 }
 
-/// Unload the agent if it is loaded; a failure (not loaded) is ignored.
+/// How long launchd may take to tear a service down after `bootout` returns:
+/// `launchctl print` can still show it for a moment (seen 2026-12-10), and a
+/// `bootstrap` in that window fails.
+const SETTLE: Duration = Duration::from_secs(10);
+
+/// Unload the agent if it is loaded, then wait until launchd no longer lists
+/// it, at most `SETTLE` (plus one last `launchctl print`). A failed bootout
+/// (not loaded) is ignored; the caller checks `is_loaded` when it must be
+/// gone, and a stderr line says when the wait ran out.
 pub fn unload() -> Result<(), String> {
     let _ = util::run_named("launchctl", &["bootout", &service()?], LAUNCHCTL_LIMIT); // not loaded is fine
+    let deadline = Instant::now() + SETTLE;
+    while is_loaded() {
+        if Instant::now() >= deadline {
+            crate::say(&format!(
+                "beacon-sender: warning: launchd still lists {LABEL} {} s after bootout",
+                SETTLE.as_secs()
+            ));
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
     Ok(())
 }
 
