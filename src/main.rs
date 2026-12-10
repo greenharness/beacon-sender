@@ -5,7 +5,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use beacon_sender::{install, managed, paths::Paths, status, uninstall, InstallArgs};
+use beacon_sender::{install, managed, paths::Paths, say, status, uninstall, InstallArgs};
 
 const HELP: &str = "beacon-sender: send greenbelay's beacons to an OTLP endpoint (opt-in, ADR-0101)
 
@@ -32,7 +32,7 @@ fn out(text: &str) {
 }
 
 fn usage(msg: &str) -> ExitCode {
-    eprintln!("beacon-sender: {msg}\nrun: beacon-sender --help");
+    say(&format!("beacon-sender: {msg}\nrun: beacon-sender --help"));
     ExitCode::from(2)
 }
 
@@ -80,7 +80,7 @@ fn main() -> ExitCode {
     let paths = match Paths::from_env() {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("beacon-sender: {e}");
+            say(&format!("beacon-sender: {e}"));
             return ExitCode::from(1);
         }
     };
@@ -91,9 +91,7 @@ fn main() -> ExitCode {
         },
         "uninstall" if rest.is_empty() => uninstall(&paths),
         "status" if rest.is_empty() => {
-            let v = status(&paths, managed::check_system(&paths));
-            out(&format!("{v}\n"));
-            Ok(())
+            status(&paths, managed::check_system(&paths)).map(|v| out(&format!("{v}\n")))
         }
         "uninstall" | "status" => return usage(&format!("unknown argument {}", rest[0])),
         other => return usage(&format!("unknown command {other}")),
@@ -101,8 +99,8 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(f) => {
-            eprintln!("beacon-sender: {}", f.message);
-            ExitCode::from(f.code as u8)
+            say(&format!("beacon-sender: {}", f.message));
+            ExitCode::from(f.code)
         }
     }
 }

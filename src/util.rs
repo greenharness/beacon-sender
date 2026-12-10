@@ -16,13 +16,22 @@ pub fn temp_path(path: &Path) -> PathBuf {
 
 /// Write `bytes` to `path` through a temp file in the same directory, then
 /// rename it into place, creating the parent directory when absent.
+/// A symlinked file (a dotfile manager's) is written through: the link stays
+/// and its target is replaced. An existing file keeps its permissions.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let resolved = std::fs::canonicalize(path).ok();
+    let path = resolved.as_deref().unwrap_or(path);
+    let mode = std::fs::metadata(path).ok().map(|m| m.permissions());
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     }
     let tmp = temp_path(path);
     std::fs::write(&tmp, bytes).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    if let Some(mode) = mode {
+        std::fs::set_permissions(&tmp, mode)
+            .map_err(|e| format!("cannot set the mode of {}: {e}", tmp.display()))?;
+    }
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp); // best effort: the error below is what matters
         format!("cannot write {}: {e}", path.display())
@@ -31,6 +40,8 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
 
 /// Remove the temp file `write_atomic` may have left beside `path`.
 pub fn remove_stale_temp(path: &Path) {
+    let resolved = std::fs::canonicalize(path).ok();
+    let path = resolved.as_deref().unwrap_or(path);
     let _ = std::fs::remove_file(temp_path(path)); // absent is the usual case
 }
 
@@ -68,7 +79,7 @@ pub fn run(prog: &Path, args: &[&str], limit: Duration) -> Result<Ran, String> {
     });
     let err_reader = std::thread::spawn(move || {
         let mut s = String::new();
-        let _ = err.read_to_string(&mut s);
+        let _ = err.read_to_string(&mut s); // a partial read still carries the answer
         s
     });
     let deadline = Instant::now() + limit;
@@ -78,7 +89,7 @@ pub fn run(prog: &Path, args: &[&str], limit: Duration) -> Result<Ran, String> {
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
             Ok(None) => {
                 let _ = child.kill(); // it may have just exited; either way we stop waiting
-                let _ = child.wait();
+                let _ = child.wait(); // reaping only; the timeout is the error
                 return Err(format!(
                     "{shown} did not finish within {} s",
                     limit.as_secs()
@@ -124,6 +135,26 @@ mod tests {
         write_atomic(&path, b"x").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"x");
         assert!(!temp_path(&path).exists());
+    }
+
+    #[test]
+    fn write_atomic_writes_through_a_symlink_and_keeps_the_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("dotfiles/settings.json");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, b"old").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.path().join("settings.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        write_atomic(&link, b"new").unwrap();
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 
     #[test]

@@ -106,7 +106,7 @@ pub fn install_tarball(tarball: &Path, sha: &str, dest: &Path) -> Result<(), Str
         .map(|m| m.file_type().is_file())
         .unwrap_or(false);
     if !ran.ok() || !is_file {
-        let _ = std::fs::remove_dir_all(&unpack);
+        let _ = std::fs::remove_dir_all(&unpack); // the unpack failed; its leftovers go too
         return Err(format!(
             "cannot unpack otelcol-contrib: {}",
             ran.stderr.trim()
@@ -114,7 +114,7 @@ pub fn install_tarball(tarball: &Path, sha: &str, dest: &Path) -> Result<(), Str
     }
     std::fs::rename(&unpacked, dest)
         .map_err(|e| format!("cannot place {}: {e}", dest.display()))?;
-    let _ = std::fs::remove_dir_all(&unpack);
+    let _ = std::fs::remove_dir_all(&unpack); // only temp files are left; a failure here is harmless
     Ok(())
 }
 
@@ -131,7 +131,10 @@ pub fn ensure(state_dir: &Path, given: Option<&Path>) -> Result<PathBuf, String>
         .join(OTELCOL_VERSION)
         .join("otelcol-contrib");
     if dest.is_file() {
-        return Ok(dest);
+        if check_version(&dest).is_ok() {
+            return Ok(dest);
+        }
+        let _ = std::fs::remove_file(&dest); // a damaged copy: fetch it again below
     }
     let (asset, sha) = pin()?;
     let dir = dest.parent().expect("dest has a parent");
@@ -139,7 +142,9 @@ pub fn ensure(state_dir: &Path, given: Option<&Path>) -> Result<PathBuf, String>
     let name = format!("otelcol-contrib_{OTELCOL_VERSION}_{asset}.tar.gz");
     let url = format!("{RELEASES}/v{OTELCOL_VERSION}/{name}");
     let part = dir.join(format!("{name}.part"));
-    eprintln!("beacon-sender: fetching otelcol-contrib {OTELCOL_VERSION} (about 100 MB)...");
+    crate::say(&format!(
+        "beacon-sender: fetching otelcol-contrib {OTELCOL_VERSION} (about 100 MB)..."
+    ));
     let ran = util::run_named(
         "curl",
         &[
@@ -147,14 +152,14 @@ pub fn ensure(state_dir: &Path, given: Option<&Path>) -> Result<PathBuf, String>
             "--connect-timeout",
             "20",
             "--max-time",
-            "600",
+            "300",
             "--retry",
             "2",
             "-o",
             &part.to_string_lossy(),
             &url,
         ],
-        Duration::from_secs(700),
+        Duration::from_secs(1000), // three tries of 300 s, plus the connects
     );
     let result = match ran {
         Ok(r) if r.ok() => install_tarball(&part, sha, &dest),

@@ -28,7 +28,7 @@ impl Fx {
         executable(
             &bin.join("launchctl"),
             &format!(
-                "#!/bin/sh\nd={d}\necho \"$@\" >> \"$d/launchctl.log\"\ncase \"$1\" in\n  bootstrap) [ -n \"$FAKE_BOOTSTRAP_FAIL\" ] && {{ echo 'Bootstrap failed: 5' >&2; exit 5; }}; touch \"$d/loaded\";;\n  bootout) [ -f \"$d/loaded\" ] || exit 3; rm -f \"$d/loaded\";;\n  print) [ -f \"$d/loaded\" ] || exit 113;;\nesac\nexit 0\n",
+                "#!/bin/sh\nd={d}\necho \"$@\" >> \"$d/launchctl.log\"\ncase \"$1\" in\n  bootstrap) [ -n \"$FAKE_BOOTSTRAP_FAIL\" ] && {{ echo 'Bootstrap failed: 5' >&2; exit 5; }}; touch \"$d/loaded\";;\n  bootout) [ -n \"$FAKE_BOOTOUT_FAIL\" ] && exit 5; [ -f \"$d/loaded\" ] || exit 3; rm -f \"$d/loaded\";;\n  print) [ -f \"$d/loaded\" ] || exit 113;;\nesac\nexit 0\n",
                 d = fx.dir.path().display()
             ),
         );
@@ -274,6 +274,65 @@ mod macos {
         let o = fx.run(&["install", "--otelcol", other.to_str().unwrap()], EP);
         assert_eq!(o.status.code(), Some(1));
         assert!(err(&o).contains("not 0.165.0"), "{}", err(&o));
+    }
+
+    #[test]
+    fn uninstall_keeps_everything_while_the_agent_stays_loaded() {
+        let fx = Fx::new();
+        assert_eq!(fx.install(EP).status.code(), Some(0));
+        let o = fx.run(&["uninstall"], &[("FAKE_BOOTOUT_FAIL", "1")]);
+        assert_eq!(o.status.code(), Some(1));
+        assert!(
+            err(&o).contains("still loaded; nothing else was removed"),
+            "{}",
+            err(&o)
+        );
+        assert!(fx.plist().is_file() && fx.state().is_dir());
+        assert_eq!(fx.settings()["env"]["GREENBELAY_BEACONS"], "on");
+        assert_eq!(fx.run(&["uninstall"], &[]).status.code(), Some(0));
+        assert_eq!(fx.status()["state"], "absent");
+    }
+
+    #[test]
+    fn uninstall_with_a_corrupt_record_says_which_keys_it_left() {
+        let fx = Fx::new();
+        assert_eq!(fx.install(EP).status.code(), Some(0));
+        std::fs::write(fx.state().join("install.json"), "{broken").unwrap();
+        let o = fx.run(&["uninstall"], &[]);
+        assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+        assert!(err(&o).contains("were left as they are"), "{}", err(&o));
+        assert!(!fx.plist().exists() && !fx.state().exists());
+    }
+
+    #[test]
+    fn a_symlinked_settings_file_stays_a_symlink() {
+        let fx = Fx::new();
+        let target = fx.p("dotfiles/settings.json");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, r#"{"theme":"dark"}"#).unwrap();
+        std::fs::create_dir_all(fx.p("home/.claude")).unwrap();
+        std::os::unix::fs::symlink(&target, fx.settings_path()).unwrap();
+        assert_eq!(fx.install(EP).status.code(), Some(0));
+        let link = std::fs::symlink_metadata(fx.settings_path()).unwrap();
+        assert!(link.file_type().is_symlink());
+        let s: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&target).unwrap()).unwrap();
+        assert_eq!(s["env"]["GREENBELAY_BEACONS"], "on");
+        assert_eq!(fx.run(&["uninstall"], &[]).status.code(), Some(0));
+        assert!(std::fs::symlink_metadata(fx.settings_path())
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    #[test]
+    fn status_fails_on_an_unreadable_settings_file() {
+        let fx = Fx::new();
+        std::fs::create_dir_all(fx.p("home/.claude")).unwrap();
+        std::fs::write(fx.settings_path(), "{oops").unwrap();
+        let o = fx.run(&["status"], &[]);
+        assert_eq!(o.status.code(), Some(1));
+        assert!(o.stdout.is_empty());
     }
 
     #[test]

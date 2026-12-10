@@ -21,11 +21,25 @@ use settings::{BEACONS, ENDPOINT};
 /// How a command ends: its exit code and the message for stderr.
 #[derive(Debug)]
 pub struct Failure {
-    pub code: i32,
+    pub code: u8,
     pub message: String,
 }
 
-fn fail(code: i32, message: impl Into<String>) -> Failure {
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Failure {}
+
+/// A line on stderr; a closed stderr is not an error worth a panic.
+pub fn say(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{line}"); // nowhere left to report it
+}
+
+fn fail(code: u8, message: impl Into<String>) -> Failure {
     Failure {
         code,
         message: message.into(),
@@ -106,13 +120,16 @@ impl Record {
             "version": 1,
             "endpoint": self.endpoint,
             "settings": {
-                "path": paths.settings(),
+                "path": paths.settings().to_string_lossy(),
                 "values": { BEACONS: "on", ENDPOINT: self.endpoint },
                 "created": { BEACONS: self.created_beacons, ENDPOINT: self.created_endpoint },
             },
-            "agent": paths.agent_plist,
-            "config": paths.config(),
-            "otelcol": { "version": fetch::OTELCOL_VERSION, "path": otelcol },
+            "agent": paths.agent_plist.to_string_lossy(),
+            "config": paths.config().to_string_lossy(),
+            "otelcol": {
+                "version": fetch::OTELCOL_VERSION,
+                "path": otelcol.map(|p| p.to_string_lossy().into_owned()),
+            },
             "complete": self.complete,
         })
     }
@@ -128,9 +145,24 @@ impl Record {
     }
 }
 
+/// The record: `Ok(None)` when absent, `Err` when it exists but cannot be read.
+pub fn read_record(paths: &Paths) -> Result<Option<Record>, String> {
+    let path = paths.record();
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    serde_json::from_str::<Value>(&text)
+        .ok()
+        .and_then(|v| Record::from_json(&v))
+        .map(Some)
+        .ok_or_else(|| format!("{} is not a beacon-sender record", path.display()))
+}
+
+/// The record, with an unreadable one treated as absent.
 pub fn load_record(paths: &Paths) -> Option<Record> {
-    let text = std::fs::read_to_string(paths.record()).ok()?;
-    Record::from_json(&serde_json::from_str(&text).ok()?)
+    read_record(paths).ok().flatten()
 }
 
 fn write_record(paths: &Paths, r: &Record, otelcol: Option<&Path>) -> Result<(), String> {
@@ -235,11 +267,11 @@ pub fn install(
     write_record(paths, &record, None).map_err(partial)?;
 
     let otelcol = fetch::ensure(&paths.state_dir, args.otelcol.as_deref()).map_err(partial)?;
-    eprintln!(
+    say(&format!(
         "beacon-sender: otelcol-contrib {}: {}",
         fetch::OTELCOL_VERSION,
         otelcol.display()
-    );
+    ));
     std::fs::create_dir_all(paths.storage())
         .map_err(|e| partial(format!("cannot create {}: {e}", paths.storage().display())))?;
     let config = collector::render(paths, &endpoint, tls.as_ref());
@@ -261,45 +293,58 @@ pub fn install(
             ran.stderr.trim()
         )));
     }
-    eprintln!(
+    say(&format!(
         "beacon-sender: collector config: {} (at most {} beacons a request)",
         paths.config().display(),
         collector::REQUEST_CAP
-    );
+    ));
     let plist = agent::render(&otelcol, &paths.config(), &paths.log());
     util::write_atomic(&paths.agent_plist, plist.as_bytes()).map_err(partial)?;
     agent::load(&paths.agent_plist).map_err(partial)?;
-    eprintln!(
+    say(&format!(
         "beacon-sender: launchd agent {} loaded: {}",
         paths::LABEL,
         paths.agent_plist.display()
-    );
+    ));
     // Settings last: beacons turn on only once the sender runs.
     let wanted = [(BEACONS, "on"), (ENDPOINT, endpoint.as_str())];
     if let Some(next) = settings::with_values(&current, &wanted).map_err(partial)? {
         settings::write(&settings_path, &next).map_err(partial)?;
     }
-    eprintln!(
+    say(&format!(
         "beacon-sender: {} env: {BEACONS}=on, {ENDPOINT}={endpoint}",
         settings_path.display()
-    );
+    ));
     record.complete = true;
     write_record(paths, &record, Some(&otelcol)).map_err(partial)?;
-    eprintln!("beacons on -> {endpoint}; undo: beacon-sender uninstall");
-    eprintln!("server-managed settings (claude.ai console) are not checked by this install");
+    say(&format!(
+        "beacons on -> {endpoint}; undo: beacon-sender uninstall"
+    ));
+    say("server-managed settings (claude.ai console) are not checked by this install");
     Ok(())
 }
 
 /// `beacon-sender uninstall`: everything install wrote, settings included.
+/// The agent must be gone before anything else is removed.
 pub fn uninstall(paths: &Paths) -> Result<(), Failure> {
     if cfg!(target_os = "linux") {
-        eprintln!("beacon-sender: nothing installed");
+        say("beacon-sender: nothing installed");
         return Ok(());
     }
-    let record = load_record(paths);
+    let record = read_record(paths);
     let mut did = false;
     if paths.agent_plist.exists() || agent::is_loaded() {
         agent::unload().map_err(|e| fail(1, e))?;
+        if agent::is_loaded() {
+            return Err(fail(
+                1,
+                format!(
+                    "the launchd agent {} is still loaded; nothing else was removed. Run: launchctl bootout gui/$(id -u)/{}, then beacon-sender uninstall",
+                    paths::LABEL,
+                    paths::LABEL
+                ),
+            ));
+        }
         if paths.agent_plist.exists() {
             std::fs::remove_file(&paths.agent_plist).map_err(|e| {
                 fail(
@@ -308,73 +353,87 @@ pub fn uninstall(paths: &Paths) -> Result<(), Failure> {
                 )
             })?;
         }
-        eprintln!(
+        say(&format!(
             "beacon-sender: launchd agent {} unloaded and removed",
             paths::LABEL
-        );
+        ));
         did = true;
     }
     util::remove_stale_temp(&paths.agent_plist);
     let settings_path = paths.settings();
-    if let Some(r) = &record {
-        let mut ours: Vec<(&str, &str)> = Vec::new();
-        if r.created_beacons {
-            ours.push((BEACONS, "on"));
-        }
-        if r.created_endpoint {
-            ours.push((ENDPOINT, r.endpoint.as_str()));
-        }
-        if let Some(current) = settings::load(&settings_path).map_err(|e| fail(1, e))? {
-            if let Some(next) = settings::without_values(&current, &ours) {
-                settings::write(&settings_path, &next).map_err(|e| fail(1, e))?;
-                eprintln!(
-                    "beacon-sender: {} env: beacon keys removed",
-                    settings_path.display()
-                );
-                did = true;
+    match &record {
+        Ok(Some(r)) => {
+            let mut ours: Vec<(&str, &str)> = Vec::new();
+            if r.created_beacons {
+                ours.push((BEACONS, "on"));
+            }
+            if r.created_endpoint {
+                ours.push((ENDPOINT, r.endpoint.as_str()));
+            }
+            if let Some(current) = settings::load(&settings_path).map_err(|e| fail(1, e))? {
+                if let Some(next) = settings::without_values(&current, &ours) {
+                    settings::write(&settings_path, &next).map_err(|e| fail(1, e))?;
+                    say(&format!(
+                        "beacon-sender: {} env: beacon keys removed",
+                        settings_path.display()
+                    ));
+                    did = true;
+                }
             }
         }
+        Ok(None) => {}
+        Err(e) => say(&format!(
+            "beacon-sender: {e}: {BEACONS} and {ENDPOINT} in {} were left as they are; remove them by hand if beacon-sender wrote them",
+            settings_path.display()
+        )),
     }
     util::remove_stale_temp(&settings_path);
     if paths.state_dir.exists() {
         if paths.storage().exists() {
-            eprintln!(
+            say(&format!(
                 "beacon-sender: dropping any unsent queued beacons in {}",
                 paths.storage().display()
-            );
+            ));
         }
         std::fs::remove_dir_all(&paths.state_dir).map_err(|e| {
             fail(
                 1,
-                format!("cannot remove {}: {e}", paths.state_dir.display()),
+                format!(
+                    "cannot remove {}: {e}; run beacon-sender uninstall again",
+                    paths.state_dir.display()
+                ),
             )
         })?;
-        eprintln!("beacon-sender: removed {}", paths.state_dir.display());
+        say(&format!(
+            "beacon-sender: removed {}",
+            paths.state_dir.display()
+        ));
         did = true;
     }
     if !did {
-        eprintln!("beacon-sender: nothing installed");
+        say("beacon-sender: nothing installed");
     }
     Ok(())
 }
 
 /// `beacon-sender status`: the JSON grh reads (`state`).
-pub fn status(paths: &Paths, managed: Result<(), managed::Conflict>) -> Value {
+pub fn status(paths: &Paths, managed: Result<(), managed::Conflict>) -> Result<Value, Failure> {
     if cfg!(target_os = "linux") {
-        return json!({
+        return Ok(json!({
             "state": "absent", "config": false,
             "agent": {"file": false, "loaded": false},
             "settings": false, "otelcol": null, "endpoint": null,
             "managed_conflict": managed.is_err(),
-        });
+        }));
     }
     let record = load_record(paths);
     let config = paths.config().is_file();
     let file = paths.agent_plist.is_file();
     let loaded = agent::is_loaded();
     let endpoint = record.as_ref().map(|r| r.endpoint.clone());
-    let settings_on = match (&endpoint, settings::load(&paths.settings())) {
-        (Some(e), Ok(Some(s))) => {
+    let current = settings::load(&paths.settings()).map_err(|e| fail(1, e))?;
+    let settings_on = match (&endpoint, current) {
+        (Some(e), Some(s)) => {
             settings::env_value(&s, BEACONS).as_deref() == Some("on")
                 && settings::env_value(&s, ENDPOINT).as_deref() == Some(e.as_str())
         }
@@ -385,8 +444,7 @@ pub fn status(paths: &Paths, managed: Result<(), managed::Conflict>) -> Value {
         .join("otelcol")
         .join(fetch::OTELCOL_VERSION)
         .join("otelcol-contrib")
-        .is_file()
-        || loaded;
+        .is_file();
     let parts = [config, file, loaded, settings_on];
     let state = if parts.iter().all(|b| *b) && record.as_ref().is_some_and(|r| r.complete) {
         "present"
@@ -395,7 +453,7 @@ pub fn status(paths: &Paths, managed: Result<(), managed::Conflict>) -> Value {
     } else {
         "absent"
     };
-    json!({
+    Ok(json!({
         "state": state,
         "config": config,
         "agent": {"file": file, "loaded": loaded},
@@ -403,7 +461,7 @@ pub fn status(paths: &Paths, managed: Result<(), managed::Conflict>) -> Value {
         "otelcol": if otelcol { Value::from(fetch::OTELCOL_VERSION) } else { Value::Null },
         "endpoint": endpoint,
         "managed_conflict": managed.is_err(),
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -445,8 +503,11 @@ mod tests {
             key: "GREENBELAY_BEACONS_ENDPOINT".into(),
             what: "set the beacon endpoint".into(),
         };
-        assert_eq!(status(&paths, Err(conflict))["managed_conflict"], true);
-        assert_eq!(status(&paths, Ok(()))["managed_conflict"], false);
+        assert_eq!(
+            status(&paths, Err(conflict)).unwrap()["managed_conflict"],
+            true
+        );
+        assert_eq!(status(&paths, Ok(())).unwrap()["managed_conflict"], false);
     }
 
     #[test]

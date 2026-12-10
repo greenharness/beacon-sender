@@ -89,4 +89,9 @@ It exits 0 in every state.
   - A managed endpoint does not stop this collector, so run
     `beacon-sender uninstall` when `managed_conflict` is true.
 
+- There is no lock, so do not run two installs, or an install and an
+  uninstall, at the same time.
+- An interrupted `uninstall` is safe to run again, and the second run
+  finishes the job.
+
 Exit codes: 0 done, 1 failed, 2 usage, 3 refused.
