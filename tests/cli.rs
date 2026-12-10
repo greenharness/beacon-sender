@@ -28,7 +28,7 @@ impl Fx {
         executable(
             &bin.join("launchctl"),
             &format!(
-                "#!/bin/sh\nd={d}\necho \"$@\" >> \"$d/launchctl.log\"\ncase \"$1\" in\n  bootstrap) [ -n \"$FAKE_BOOTSTRAP_FAIL\" ] && {{ echo 'Bootstrap failed: 5' >&2; exit 5; }}; touch \"$d/loaded\";;\n  bootout) [ -n \"$FAKE_BOOTOUT_FAIL\" ] && exit 5; [ -f \"$d/loaded\" ] || exit 3; rm -f \"$d/loaded\"; [ -n \"$FAKE_BOOTOUT_LAG\" ] && echo \"$FAKE_BOOTOUT_LAG\" > \"$d/lag\";;\n  print) if [ -s \"$d/lag\" ]; then n=$(cat \"$d/lag\"); if [ \"$n\" -gt 0 ]; then echo $((n-1)) > \"$d/lag\"; exit 0; fi; fi; [ -f \"$d/loaded\" ] || exit 113;;\nesac\nexit 0\n",
+                "#!/bin/sh\nd={d}\necho \"$@\" >> \"$d/launchctl.log\"\ncase \"$1\" in\n  bootstrap) [ -n \"$FAKE_BOOTSTRAP_FAIL\" ] && {{ echo 'Bootstrap failed: 5' >&2; exit 5; }}; if [ -s \"$d/lag\" ] && [ \"$(cat \"$d/lag\")\" -gt 0 ]; then echo 'Bootstrap failed: 5: Input/output error' >&2; exit 5; fi; touch \"$d/loaded\";;\n  bootout) [ -n \"$FAKE_BOOTOUT_FAIL\" ] && exit 5; [ -f \"$d/loaded\" ] || exit 3; rm -f \"$d/loaded\"; [ -n \"$FAKE_BOOTOUT_LAG\" ] && echo \"$FAKE_BOOTOUT_LAG\" > \"$d/lag\";;\n  print) if [ -s \"$d/lag\" ]; then n=$(cat \"$d/lag\"); if [ \"$n\" -gt 0 ]; then echo $((n-1)) > \"$d/lag\"; exit 0; fi; fi; [ -f \"$d/loaded\" ] || exit 113;;\nesac\nexit 0\n",
                 d = fx.dir.path().display()
             ),
         );
@@ -304,6 +304,18 @@ mod macos {
         let o = fx.run(&["uninstall"], &[("FAKE_BOOTOUT_LAG", "3")]);
         assert_eq!(o.status.code(), Some(0), "{}", err(&o));
         assert!(!fx.plist().exists() && !fx.state().exists());
+    }
+
+    #[test]
+    fn a_reinstall_waits_for_launchd_before_bootstrap() {
+        let fx = Fx::new();
+        assert_eq!(fx.install(EP).status.code(), Some(0));
+        // While launchd still lists the old agent, bootstrap fails (the fake).
+        let mut env = EP.to_vec();
+        env.push(("FAKE_BOOTOUT_LAG", "3"));
+        let o = fx.install(&env);
+        assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+        assert_eq!(fx.status()["state"], "present");
     }
 
     #[test]
