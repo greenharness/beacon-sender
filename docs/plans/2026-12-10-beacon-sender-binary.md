@@ -21,3 +21,4 @@ crate, its CI and its release workflow.
 - backend (sonnet): round 1 approve-with-changes (8 findings: bootout, corrupt record, symlink and mode, version check, limits, tests), all fixed or documented; Delta approve.
 - lang:rust (sonnet): round 1 approve-with-changes, 7 findings: paths made lossy, u8 code, Display. Deliberate: String errors and the pub surface. Delta approve.
 - unix (sonnet): round 1 approve-with-changes, 6 findings: bootout, `say()`, status exit 1, README rerun note. Delta approve. Carried: curl at 300 s (canonical Decision log).
+- CI fix (Linux clippy: test helpers unused off macOS, now cfg-gated): implementation-review round 1 approve-with-changes, the one low (`e`) deliberate; the profiles carry their Delta approve.
