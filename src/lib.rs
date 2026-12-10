@@ -1,0 +1,474 @@
+//! beacon-sender: send greenbelay's beacon spool to an OTLP endpoint, as the
+//! opt-in route of ADR-0101 (`beacon.consent`). `install` refuses where
+//! managed settings set or forbid an endpoint.
+
+pub mod agent;
+pub mod collector;
+pub mod fetch;
+pub mod managed;
+pub mod paths;
+pub mod settings;
+pub mod util;
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde_json::{json, Map, Value};
+
+use paths::Paths;
+use settings::{BEACONS, ENDPOINT};
+
+/// How a command ends: its exit code and the message for stderr.
+#[derive(Debug)]
+pub struct Failure {
+    pub code: i32,
+    pub message: String,
+}
+
+fn fail(code: i32, message: impl Into<String>) -> Failure {
+    Failure {
+        code,
+        message: message.into(),
+    }
+}
+
+pub const LINUX_REFUSAL: &str =
+    "not supported on Linux yet (macOS only in 0.1.0); nothing was written";
+
+/// What `install` was given.
+#[derive(Debug, Default, Clone)]
+pub struct InstallArgs {
+    pub endpoint: Option<String>,
+    pub client_cert: Option<String>,
+    pub client_key: Option<String>,
+    pub otelcol: Option<PathBuf>,
+}
+
+impl InstallArgs {
+    /// Fill what no flag gave from the environment.
+    pub fn with_env(mut self) -> InstallArgs {
+        let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+        self.endpoint = self.endpoint.or_else(|| env("BEACON_SENDER_ENDPOINT"));
+        self.client_cert = self
+            .client_cert
+            .or_else(|| env("BEACON_SENDER_CLIENT_CERT"));
+        self.client_key = self.client_key.or_else(|| env("BEACON_SENDER_CLIENT_KEY"));
+        self
+    }
+}
+
+/// The endpoint, checked and without a trailing slash: `https://` with no
+/// userinfo, query or fragment, or `http://` to a loopback host.
+pub fn check_endpoint(raw: &str) -> Result<String, String> {
+    let e = raw.trim().trim_end_matches('/');
+    let (scheme, rest) = e
+        .split_once("://")
+        .ok_or_else(|| format!("endpoint {e:?} is not a URL (https://host[:port])"))?;
+    if e.contains('?') || e.contains('#') {
+        return Err("the endpoint must not carry a query or fragment".into());
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.contains('@') {
+        return Err("the endpoint must not carry a user or password (user:pass@)".into());
+    }
+    if authority.is_empty() {
+        return Err(format!("endpoint {e:?} has no host"));
+    }
+    let host = if let Some(v6) = authority.strip_prefix('[') {
+        v6.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    match scheme {
+        "https" => Ok(e.to_string()),
+        "http" if ["127.0.0.1", "localhost", "::1"].contains(&host) => Ok(e.to_string()),
+        "http" => Err(
+            "plain http is allowed only to a loopback host (127.0.0.1, ::1, localhost); use https"
+                .into(),
+        ),
+        other => Err(format!("unsupported scheme {other:?}; use https")),
+    }
+}
+
+/// The record `install` keeps of what it wrote.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Record {
+    pub endpoint: String,
+    /// Per settings key: whether install created it (else it was already there).
+    pub created_beacons: bool,
+    pub created_endpoint: bool,
+    pub complete: bool,
+}
+
+impl Record {
+    fn to_json(&self, paths: &Paths, otelcol: Option<&Path>) -> Value {
+        json!({
+            "version": 1,
+            "endpoint": self.endpoint,
+            "settings": {
+                "path": paths.settings(),
+                "values": { BEACONS: "on", ENDPOINT: self.endpoint },
+                "created": { BEACONS: self.created_beacons, ENDPOINT: self.created_endpoint },
+            },
+            "agent": paths.agent_plist,
+            "config": paths.config(),
+            "otelcol": { "version": fetch::OTELCOL_VERSION, "path": otelcol },
+            "complete": self.complete,
+        })
+    }
+
+    fn from_json(v: &Value) -> Option<Record> {
+        let created = v.pointer("/settings/created")?;
+        Some(Record {
+            endpoint: v.get("endpoint")?.as_str()?.to_string(),
+            created_beacons: created.get(BEACONS)?.as_bool()?,
+            created_endpoint: created.get(ENDPOINT)?.as_bool()?,
+            complete: v.get("complete").and_then(Value::as_bool).unwrap_or(false),
+        })
+    }
+}
+
+pub fn load_record(paths: &Paths) -> Option<Record> {
+    let text = std::fs::read_to_string(paths.record()).ok()?;
+    Record::from_json(&serde_json::from_str(&text).ok()?)
+}
+
+fn write_record(paths: &Paths, r: &Record, otelcol: Option<&Path>) -> Result<(), String> {
+    let mut text =
+        serde_json::to_string_pretty(&r.to_json(paths, otelcol)).map_err(|e| e.to_string())?;
+    text.push('\n');
+    util::write_atomic(&paths.record(), text.as_bytes())
+}
+
+/// The settings values the person set themselves, which install must not
+/// replace: a key that differs from what install would write and that the
+/// record does not own.
+fn foreign_value(
+    current: &Map<String, Value>,
+    endpoint: &str,
+    record: Option<&Record>,
+) -> Option<String> {
+    if let Some(v) = settings::env_value(current, BEACONS) {
+        let ours = record.is_some_and(|r| r.created_beacons);
+        if v != "on" && !ours {
+            return Some(format!("{BEACONS}={v}"));
+        }
+    }
+    if let Some(v) = settings::env_value(current, ENDPOINT) {
+        let ours = record.is_some_and(|r| r.created_endpoint && r.endpoint == v);
+        if v != endpoint && !ours {
+            return Some(format!("{ENDPOINT}={v}"));
+        }
+    }
+    None
+}
+
+const PARTIAL: &str =
+    "partial install; run: beacon-sender install again, or beacon-sender uninstall";
+
+/// `beacon-sender install`. Progress goes to stderr.
+pub fn install(
+    paths: &Paths,
+    args: InstallArgs,
+    managed: Result<(), managed::Conflict>,
+) -> Result<(), Failure> {
+    if cfg!(target_os = "linux") {
+        return Err(fail(1, LINUX_REFUSAL));
+    }
+    managed.map_err(|c| fail(3, c.message()))?;
+    let endpoint = args.endpoint.as_deref().ok_or_else(|| {
+        fail(
+            2,
+            "no endpoint: set BEACON_SENDER_ENDPOINT=https://... and run again (grh install beacon-sender)",
+        )
+    })?;
+    let endpoint = check_endpoint(endpoint).map_err(|e| fail(2, e))?;
+    let tls = match (&args.client_cert, &args.client_key) {
+        (None, None) => None,
+        (Some(cert), Some(key)) => {
+            for p in [cert, key] {
+                if !Path::new(p).is_file() {
+                    return Err(fail(2, format!("{p} does not exist")));
+                }
+            }
+            Some(collector::Tls {
+                cert: cert.clone(),
+                key: key.clone(),
+            })
+        }
+        _ => {
+            return Err(fail(
+                2,
+                "a client certificate needs its key: give both BEACON_SENDER_CLIENT_CERT and BEACON_SENDER_CLIENT_KEY, or neither",
+            ))
+        }
+    };
+    let settings_path = paths.settings();
+    let current = settings::load(&settings_path)
+        .map_err(|e| fail(1, e))?
+        .unwrap_or_default();
+    let previous = load_record(paths);
+    if let Some(v) = foreign_value(&current, &endpoint, previous.as_ref()) {
+        return Err(fail(
+            3,
+            format!(
+                "refused: {} already sets {v}, which beacon-sender did not write; it was left as it is. Remove it to let beacon-sender manage beacons; nothing was written",
+                settings_path.display()
+            ),
+        ));
+    }
+    // The record goes first, so a failed run can be run again or uninstalled.
+    let created = |key: &str, value: &str| {
+        let was_ours = previous.as_ref().is_some_and(|r| match key {
+            BEACONS => r.created_beacons,
+            _ => r.created_endpoint,
+        });
+        was_ours || settings::env_value(&current, key).as_deref() != Some(value)
+    };
+    let mut record = Record {
+        endpoint: endpoint.clone(),
+        created_beacons: created(BEACONS, "on"),
+        created_endpoint: created(ENDPOINT, &endpoint),
+        complete: false,
+    };
+    let partial = |e: String| fail(1, format!("{e}\n{PARTIAL}"));
+    write_record(paths, &record, None).map_err(partial)?;
+
+    let otelcol = fetch::ensure(&paths.state_dir, args.otelcol.as_deref()).map_err(partial)?;
+    eprintln!(
+        "beacon-sender: otelcol-contrib {}: {}",
+        fetch::OTELCOL_VERSION,
+        otelcol.display()
+    );
+    std::fs::create_dir_all(paths.storage())
+        .map_err(|e| partial(format!("cannot create {}: {e}", paths.storage().display())))?;
+    let config = collector::render(paths, &endpoint, tls.as_ref());
+    util::write_atomic(&paths.config(), config.as_bytes()).map_err(partial)?;
+    let config_arg = format!("--config={}", paths.config().display());
+    let ran = util::run(
+        &otelcol,
+        &[
+            "validate",
+            &config_arg,
+            "--feature-gates=+stanza.synchronousLogEmitter",
+        ],
+        Duration::from_secs(60),
+    )
+    .map_err(partial)?;
+    if !ran.ok() {
+        return Err(partial(format!(
+            "the collector config does not validate: {}",
+            ran.stderr.trim()
+        )));
+    }
+    eprintln!(
+        "beacon-sender: collector config: {} (at most {} beacons a request)",
+        paths.config().display(),
+        collector::REQUEST_CAP
+    );
+    let plist = agent::render(&otelcol, &paths.config(), &paths.log());
+    util::write_atomic(&paths.agent_plist, plist.as_bytes()).map_err(partial)?;
+    agent::load(&paths.agent_plist).map_err(partial)?;
+    eprintln!(
+        "beacon-sender: launchd agent {} loaded: {}",
+        paths::LABEL,
+        paths.agent_plist.display()
+    );
+    // Settings last: beacons turn on only once the sender runs.
+    let wanted = [(BEACONS, "on"), (ENDPOINT, endpoint.as_str())];
+    if let Some(next) = settings::with_values(&current, &wanted).map_err(partial)? {
+        settings::write(&settings_path, &next).map_err(partial)?;
+    }
+    eprintln!(
+        "beacon-sender: {} env: {BEACONS}=on, {ENDPOINT}={endpoint}",
+        settings_path.display()
+    );
+    record.complete = true;
+    write_record(paths, &record, Some(&otelcol)).map_err(partial)?;
+    eprintln!("beacons on -> {endpoint}; undo: beacon-sender uninstall");
+    eprintln!("server-managed settings (claude.ai console) are not checked by this install");
+    Ok(())
+}
+
+/// `beacon-sender uninstall`: everything install wrote, settings included.
+pub fn uninstall(paths: &Paths) -> Result<(), Failure> {
+    if cfg!(target_os = "linux") {
+        eprintln!("beacon-sender: nothing installed");
+        return Ok(());
+    }
+    let record = load_record(paths);
+    let mut did = false;
+    if paths.agent_plist.exists() || agent::is_loaded() {
+        agent::unload().map_err(|e| fail(1, e))?;
+        if paths.agent_plist.exists() {
+            std::fs::remove_file(&paths.agent_plist).map_err(|e| {
+                fail(
+                    1,
+                    format!("cannot remove {}: {e}", paths.agent_plist.display()),
+                )
+            })?;
+        }
+        eprintln!(
+            "beacon-sender: launchd agent {} unloaded and removed",
+            paths::LABEL
+        );
+        did = true;
+    }
+    util::remove_stale_temp(&paths.agent_plist);
+    let settings_path = paths.settings();
+    if let Some(r) = &record {
+        let mut ours: Vec<(&str, &str)> = Vec::new();
+        if r.created_beacons {
+            ours.push((BEACONS, "on"));
+        }
+        if r.created_endpoint {
+            ours.push((ENDPOINT, r.endpoint.as_str()));
+        }
+        if let Some(current) = settings::load(&settings_path).map_err(|e| fail(1, e))? {
+            if let Some(next) = settings::without_values(&current, &ours) {
+                settings::write(&settings_path, &next).map_err(|e| fail(1, e))?;
+                eprintln!(
+                    "beacon-sender: {} env: beacon keys removed",
+                    settings_path.display()
+                );
+                did = true;
+            }
+        }
+    }
+    util::remove_stale_temp(&settings_path);
+    if paths.state_dir.exists() {
+        if paths.storage().exists() {
+            eprintln!(
+                "beacon-sender: dropping any unsent queued beacons in {}",
+                paths.storage().display()
+            );
+        }
+        std::fs::remove_dir_all(&paths.state_dir).map_err(|e| {
+            fail(
+                1,
+                format!("cannot remove {}: {e}", paths.state_dir.display()),
+            )
+        })?;
+        eprintln!("beacon-sender: removed {}", paths.state_dir.display());
+        did = true;
+    }
+    if !did {
+        eprintln!("beacon-sender: nothing installed");
+    }
+    Ok(())
+}
+
+/// `beacon-sender status`: the JSON grh reads (`state`).
+pub fn status(paths: &Paths, managed: Result<(), managed::Conflict>) -> Value {
+    if cfg!(target_os = "linux") {
+        return json!({
+            "state": "absent", "config": false,
+            "agent": {"file": false, "loaded": false},
+            "settings": false, "otelcol": null, "endpoint": null,
+            "managed_conflict": managed.is_err(),
+        });
+    }
+    let record = load_record(paths);
+    let config = paths.config().is_file();
+    let file = paths.agent_plist.is_file();
+    let loaded = agent::is_loaded();
+    let endpoint = record.as_ref().map(|r| r.endpoint.clone());
+    let settings_on = match (&endpoint, settings::load(&paths.settings())) {
+        (Some(e), Ok(Some(s))) => {
+            settings::env_value(&s, BEACONS).as_deref() == Some("on")
+                && settings::env_value(&s, ENDPOINT).as_deref() == Some(e.as_str())
+        }
+        _ => false,
+    };
+    let otelcol = paths
+        .state_dir
+        .join("otelcol")
+        .join(fetch::OTELCOL_VERSION)
+        .join("otelcol-contrib")
+        .is_file()
+        || loaded;
+    let parts = [config, file, loaded, settings_on];
+    let state = if parts.iter().all(|b| *b) && record.as_ref().is_some_and(|r| r.complete) {
+        "present"
+    } else if parts.iter().any(|b| *b) || record.is_some() {
+        "partial"
+    } else {
+        "absent"
+    };
+    json!({
+        "state": state,
+        "config": config,
+        "agent": {"file": file, "loaded": loaded},
+        "settings": settings_on,
+        "otelcol": if otelcol { Value::from(fetch::OTELCOL_VERSION) } else { Value::Null },
+        "endpoint": endpoint,
+        "managed_conflict": managed.is_err(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn endpoints() {
+        assert_eq!(
+            check_endpoint("https://b.example/").unwrap(),
+            "https://b.example"
+        );
+        assert!(check_endpoint("http://127.0.0.1:4318").is_ok());
+        assert!(check_endpoint("http://[::1]:4318").is_ok());
+        assert!(check_endpoint("http://b.example")
+            .unwrap_err()
+            .contains("loopback"));
+        assert!(check_endpoint("https://u:p@b.example")
+            .unwrap_err()
+            .contains("user"));
+        assert!(check_endpoint("https://b.example?k=v")
+            .unwrap_err()
+            .contains("query"));
+        assert!(check_endpoint("b.example").is_err());
+    }
+
+    #[test]
+    fn status_reports_a_managed_conflict() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            state_dir: d.path().join("state"),
+            claude_dir: d.path().join(".claude"),
+            agent_plist: d.path().join("agent.plist"),
+            managed_dir: d.path().join("managed"),
+            managed_plists: vec![],
+        };
+        let conflict = managed::Conflict::Sets {
+            source: d.path().join("managed/managed-settings.json"),
+            key: "GREENBELAY_BEACONS_ENDPOINT".into(),
+            what: "set the beacon endpoint".into(),
+        };
+        assert_eq!(status(&paths, Err(conflict))["managed_conflict"], true);
+        assert_eq!(status(&paths, Ok(()))["managed_conflict"], false);
+    }
+
+    #[test]
+    fn a_foreign_value_is_named_and_our_own_is_not() {
+        let s: Map<String, Value> =
+            serde_json::from_str(r#"{"env":{"GREENBELAY_BEACONS_ENDPOINT":"https://mine"}}"#)
+                .unwrap();
+        assert!(foreign_value(&s, "https://new", None)
+            .unwrap()
+            .contains("https://mine"));
+        assert!(foreign_value(&s, "https://mine", None).is_none());
+        let ours = Record {
+            endpoint: "https://mine".into(),
+            created_beacons: true,
+            created_endpoint: true,
+            complete: true,
+        };
+        assert!(foreign_value(&s, "https://new", Some(&ours)).is_none());
+        let off: Map<String, Value> =
+            serde_json::from_str(r#"{"env":{"GREENBELAY_BEACONS":"off"}}"#).unwrap();
+        assert!(foreign_value(&off, "https://e", None)
+            .unwrap()
+            .contains("off"));
+    }
+}

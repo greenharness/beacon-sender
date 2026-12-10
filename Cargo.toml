@@ -1,0 +1,23 @@
+[package]
+name = "beacon-sender"
+description = "Sends greenbelay beacons to an OTLP endpoint: an opt-in grh part"
+version = "0.1.0"
+license = "MIT"
+repository = "https://github.com/greenharness/beacon-sender"
+edition = "2021"
+rust-version = "1.80"
+
+# Few dependencies: downloads go through `curl` and unpacking through `tar`,
+# both on PATH, so no HTTP or archive crate is compiled in.
+[dependencies]
+serde_json = { version = "1.0", features = ["preserve_order"] }
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+strip = true
