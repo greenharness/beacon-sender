@@ -55,7 +55,7 @@ pub fn render(otelcol: &Path, config: &Path, log: &Path) -> String {
 /// binary that launchd runs (errno 65 on a LAN address, t81) but not an Apple
 /// platform binary, so the collector reaches the LAN through this.
 pub fn render_relay(host: &str, port: u16, log: &Path) -> String {
-    let (host, port) = (xml(host), port);
+    let host = xml(host);
     let log = xml(&log.to_string_lossy());
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>

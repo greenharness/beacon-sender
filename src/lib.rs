@@ -140,6 +140,9 @@ fn is_lan(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v) => v.is_private() || v.is_link_local(),
         std::net::IpAddr::V6(v) => {
+            if let Some(v4) = v.to_ipv4_mapped() {
+                return is_lan(std::net::IpAddr::V4(v4));
+            }
             let first = v.segments()[0];
             (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
         }
@@ -339,7 +342,9 @@ pub fn install(
         ));
     }
     let mut plan = needs_relay(&endpoint).map_err(|e| fail(2, e))?;
-    if matches!(plan, RelayPlan::Unknown) && paths.relay_plist.exists() {
+    if matches!(plan, RelayPlan::Unknown)
+        && (paths.relay_plist.exists() || agent::is_loaded(paths::RELAY_LABEL))
+    {
         // A relay is already there and the name does not resolve now: keep using it.
         if let Some((host, port)) = host_port(&endpoint) {
             plan = RelayPlan::Use(collector::Relay { host, port });
@@ -408,7 +413,13 @@ pub fn install(
         Some(r) => {
             let plist = agent::render_relay(&r.host, r.port, &paths.log());
             util::write_atomic(&paths.relay_plist, plist.as_bytes()).map_err(partial)?;
-            agent::load(&paths.relay_plist, paths::RELAY_LABEL).map_err(partial)?;
+            agent::load(&paths.relay_plist, paths::RELAY_LABEL).map_err(|e| {
+                partial(format!(
+                    "{e}\n(the relay listens on 127.0.0.1:{}; lsof -iTCP:{} -sTCP:LISTEN shows who holds it)",
+                    paths::RELAY_PORT,
+                    paths::RELAY_PORT
+                ))
+            })?;
             say(&format!(
                 "beacon-sender: launchd agent {} loaded: 127.0.0.1:{} -> {}:{} (macOS Local Network privacy blocks an unsigned binary from the LAN under launchd; Apple's nc is not)",
                 paths::RELAY_LABEL,
@@ -669,6 +680,13 @@ mod tests {
     fn a_host_that_could_be_an_nc_option_is_refused() {
         assert_eq!(host_port("https://-evil.example"), None);
         assert_eq!(host_port("https://a b.example"), None);
+    }
+
+    #[test]
+    fn a_mapped_v4_address_is_judged_as_v4() {
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        assert!(is_lan(ip("::ffff:192.168.1.1")));
+        assert!(!is_lan(ip("::ffff:8.8.8.8")));
     }
 
     #[test]

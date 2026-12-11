@@ -220,6 +220,29 @@ mod macos {
     }
 
     #[test]
+    fn a_host_that_does_not_resolve_keeps_a_present_relay_and_warns_otherwise() {
+        let fx = Fx::new();
+        let ep = [("BEACON_SENDER_ENDPOINT", "https://nohost.invalid")];
+        let relay = fx.p("home/Library/LaunchAgents/com.greenharness.beacon-relay.plist");
+        let o = fx.install(&ep);
+        assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+        assert!(err(&o).contains("cannot resolve"));
+        assert!(!relay.exists());
+        let config = std::fs::read_to_string(fx.state().join("collector.yaml")).unwrap();
+        assert!(config.contains(r#"logs_endpoint: "https://nohost.invalid/v1/logs""#));
+        // With a relay already installed for it, the relay stays in use.
+        let on = [
+            ("BEACON_SENDER_ENDPOINT", "https://nohost.invalid"),
+            ("BEACON_SENDER_RELAY", "on"),
+        ];
+        assert_eq!(fx.install(&on).status.code(), Some(0));
+        assert_eq!(fx.install(&ep).status.code(), Some(0));
+        assert!(relay.exists());
+        let config = std::fs::read_to_string(fx.state().join("collector.yaml")).unwrap();
+        assert!(config.contains("https://127.0.0.1:47443/v1/logs"));
+    }
+
+    #[test]
     fn a_bad_relay_override_is_usage() {
         let fx = Fx::new();
         let o = fx.install(&[
