@@ -38,6 +38,16 @@ pub struct Relay {
     pub port: u16,
 }
 
+/// The authority and the path prefix of a checked endpoint
+/// (`https://host:8443/otel` gives `host:8443` and `/otel`).
+fn authority_and_path(endpoint: &str) -> (&str, &str) {
+    let rest = endpoint.split_once("://").map_or(endpoint, |(_, r)| r);
+    match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    }
+}
+
 pub fn render(paths: &Paths, endpoint: &str, tls: Option<&Tls>, relay: Option<&Relay>) -> String {
     let mut tls_lines = String::new();
     if let Some(t) = tls {
@@ -50,9 +60,12 @@ pub fn render(paths: &Paths, endpoint: &str, tls: Option<&Tls>, relay: Option<&R
     let (logs, headers_block) = match relay {
         Some(r) => {
             tls_lines.push_str(&format!("      server_name_override: {}\n", q(&r.host)));
+            // What a direct send would carry: the endpoint's own authority
+            // (with its port) as Host, and its path prefix.
+            let (authority, path) = authority_and_path(endpoint);
             (
-                format!("https://127.0.0.1:{}/v1/logs", r.port),
-                format!("    headers:\n      Host: {}\n", q(&r.host)),
+                format!("https://127.0.0.1:{}{path}/v1/logs", r.port),
+                format!("    headers:\n      Host: {}\n", q(authority)),
             )
         }
         None => (format!("{endpoint}/v1/logs"), String::new()),
@@ -130,6 +143,18 @@ mod tests {
             managed_dir: PathBuf::from("/m"),
             managed_plists: vec![],
         }
+    }
+
+    #[test]
+    fn a_relay_keeps_the_endpoints_port_and_path() {
+        let r = Relay {
+            host: "b.example".into(),
+            port: 47443,
+        };
+        let c = render(&paths(), "https://b.example:8443/otel", None, Some(&r));
+        assert!(c.contains(r#"logs_endpoint: "https://127.0.0.1:47443/otel/v1/logs""#));
+        assert!(c.contains("      Host: \"b.example:8443\"\n"));
+        assert!(c.contains("server_name_override: \"b.example\""));
     }
 
     #[test]

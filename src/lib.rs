@@ -159,6 +159,14 @@ enum RelayPlan {
 /// resolves to a LAN address. `BEACON_SENDER_RELAY=on|off` overrides.
 fn needs_relay(endpoint: &str) -> Result<RelayPlan, String> {
     let forced = std::env::var("BEACON_SENDER_RELAY").ok();
+    if let Some(v) = forced.as_deref() {
+        if !["on", "off", "auto"].contains(&v) {
+            return Err(format!("BEACON_SENDER_RELAY={v:?}: use on, off or auto"));
+        }
+    }
+    if forced.as_deref() == Some("on") && !endpoint.starts_with("https://") {
+        return Err("BEACON_SENDER_RELAY=on needs an https endpoint".into());
+    }
     let Some((host, port)) = host_port(endpoint) else {
         if forced.as_deref() == Some("on") {
             return Err(format!(
@@ -170,12 +178,7 @@ fn needs_relay(endpoint: &str) -> Result<RelayPlan, String> {
     match forced.as_deref() {
         Some("off") => return Ok(RelayPlan::Drop),
         Some("on") => return Ok(RelayPlan::Use(collector::Relay { host, port })),
-        Some("auto") | None => {}
-        Some(other) => {
-            return Err(format!(
-                "BEACON_SENDER_RELAY={other:?}: use on, off or auto"
-            ))
-        }
+        _ => {} // auto (any other value was refused above)
     }
     use std::net::ToSocketAddrs;
     Ok(match (host.as_str(), port).to_socket_addrs() {
