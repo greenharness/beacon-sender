@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.1.2
+
+- A LAN beacon host is reached through a relay (blue-factory t81). Under
+  launchd, macOS Local Network privacy refuses an unsigned binary: every send
+  from otelcol-contrib failed with `dial tcp 192.168.x.x:443: no route to host`,
+  while the same config run from a shell delivered. Apple's own binaries are
+  exempt, so when the endpoint's host resolves to a private address, `install`
+  also loads the agent `com.greenharness.beacon-relay`: launchd listens on
+  127.0.0.1:47443 and runs `/usr/bin/nc host port` per connection. The
+  collector sends to that port, with the real host as TLS server name and
+  `Host` header, so TLS and mTLS stay end to end.
+- `uninstall` removes the relay, a reinstall to a public endpoint removes a
+  stale one, and `status` reports `relay`. `BEACON_SENDER_RELAY=on|off`
+  overrides the detection.
+- Beacons sent while the host was unreachable were dropped by the collector,
+  not queued (otelcol treats the dial failure as permanent here); they are not
+  re-sent.
+
 ## v0.1.1
 
 - `uninstall` and `install` wait for launchd to tear the agent down after

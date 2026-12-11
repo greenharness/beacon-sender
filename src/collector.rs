@@ -30,15 +30,52 @@ fn q(s: &str) -> String {
     serde_json::to_string(s).expect("a string serialises")
 }
 
-pub fn render(paths: &Paths, endpoint: &str, tls: Option<&Tls>) -> String {
-    let tls_block = match tls {
-        Some(t) => format!(
-            "    tls:\n      cert_file: {}\n      key_file: {}\n",
+/// Send through the local relay: the collector dials `127.0.0.1:port`, and
+/// names the real host in the TLS server name and the `Host` header.
+#[derive(Debug, Clone)]
+pub struct Relay {
+    pub host: String,
+    pub port: u16,
+}
+
+/// The authority and the path prefix of a checked endpoint
+/// (`https://host:8443/otel` gives `host:8443` and `/otel`).
+fn authority_and_path(endpoint: &str) -> (&str, &str) {
+    let rest = endpoint.split_once("://").map_or(endpoint, |(_, r)| r);
+    match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    }
+}
+
+pub fn render(paths: &Paths, endpoint: &str, tls: Option<&Tls>, relay: Option<&Relay>) -> String {
+    let mut tls_lines = String::new();
+    if let Some(t) = tls {
+        tls_lines.push_str(&format!(
+            "      cert_file: {}\n      key_file: {}\n",
             q(&t.cert),
             q(&t.key)
-        ),
-        None => String::new(),
+        ));
+    }
+    let (logs, headers_block) = match relay {
+        Some(r) => {
+            tls_lines.push_str(&format!("      server_name_override: {}\n", q(&r.host)));
+            // What a direct send would carry: the endpoint's own authority
+            // (with its port) as Host, and its path prefix.
+            let (authority, path) = authority_and_path(endpoint);
+            (
+                format!("https://127.0.0.1:{}{path}/v1/logs", r.port),
+                format!("    headers:\n      Host: {}\n", q(authority)),
+            )
+        }
+        None => (format!("{endpoint}/v1/logs"), String::new()),
     };
+    let tls_block = if tls_lines.is_empty() {
+        String::new()
+    } else {
+        format!("    tls:\n{tls_lines}")
+    };
+    let tls_block = format!("{headers_block}{tls_block}");
     format!(
         "# Written by beacon-sender {version}; `beacon-sender install` rewrites it.\n\
 extensions:\n\
@@ -86,7 +123,7 @@ service:\n\
         version = env!("CARGO_PKG_VERSION"),
         storage = q(&paths.storage().to_string_lossy()),
         spool = q(&paths.spool_glob().to_string_lossy()),
-        logs = q(&format!("{endpoint}/v1/logs")),
+        logs = q(&logs),
         queue = QUEUE_SIZE,
         cap = REQUEST_CAP,
     )
@@ -102,14 +139,45 @@ mod tests {
             state_dir: PathBuf::from("/s/beacon-sender"),
             claude_dir: PathBuf::from("/h/.claude"),
             agent_plist: PathBuf::from("/h/Library/LaunchAgents/x.plist"),
+            relay_plist: PathBuf::from("/h/Library/LaunchAgents/r.plist"),
             managed_dir: PathBuf::from("/m"),
             managed_plists: vec![],
         }
     }
 
     #[test]
+    fn a_relay_keeps_the_endpoints_port_and_path() {
+        let r = Relay {
+            host: "b.example".into(),
+            port: 47443,
+        };
+        let c = render(&paths(), "https://b.example:8443/otel", None, Some(&r));
+        assert!(c.contains(r#"logs_endpoint: "https://127.0.0.1:47443/otel/v1/logs""#));
+        assert!(c.contains("      Host: \"b.example:8443\"\n"));
+        assert!(c.contains("server_name_override: \"b.example\""));
+    }
+
+    #[test]
+    fn a_relay_names_the_real_host_in_sni_and_host() {
+        let r = Relay {
+            host: "b.example".into(),
+            port: 47443,
+        };
+        let c = render(&paths(), "https://b.example", None, Some(&r));
+        assert!(c.contains(r#"logs_endpoint: "https://127.0.0.1:47443/v1/logs""#));
+        assert!(c.contains("    headers:\n      Host: \"b.example\"\n"));
+        assert!(c.contains("    tls:\n      server_name_override: \"b.example\"\n"));
+        let t = Tls {
+            cert: "/c".into(),
+            key: "/k".into(),
+        };
+        let c = render(&paths(), "https://b.example", Some(&t), Some(&r));
+        assert!(c.contains("      key_file: \"/k\"\n      server_name_override"));
+    }
+
+    #[test]
     fn the_config_carries_the_cap_the_bound_and_the_paths() {
-        let c = render(&paths(), "https://e.example", None);
+        let c = render(&paths(), "https://e.example", None, None);
         assert!(c.contains("max_size: 2000"));
         assert!(c.contains("queue_size: 100000"));
         assert!(c.contains("block_on_overflow: true"));
@@ -125,7 +193,7 @@ mod tests {
             cert: "/c.crt".into(),
             key: "/c.key".into(),
         };
-        let c = render(&paths(), "https://e", Some(&t));
+        let c = render(&paths(), "https://e", Some(&t), None);
         assert!(c.contains("    tls:\n      cert_file: \"/c.crt\"\n      key_file: \"/c.key\"\n"));
     }
 }

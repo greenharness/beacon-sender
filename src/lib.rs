@@ -104,6 +104,98 @@ pub fn check_endpoint(raw: &str) -> Result<String, String> {
     }
 }
 
+/// The host and port of a checked endpoint (https default port 443).
+fn host_port(endpoint: &str) -> Option<(String, u16)> {
+    let (scheme, rest) = endpoint.split_once("://")?;
+    let authority = rest.split('/').next()?;
+    let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
+        let (h, after) = v6.split_once(']')?;
+        (h.to_string(), after.strip_prefix(':'))
+    } else {
+        match authority.split_once(':') {
+            Some((h, p)) => (h.to_string(), Some(p)),
+            None => (authority.to_string(), None),
+        }
+    };
+    // The host reaches nc's argv: hostname or IP characters only, never a flag.
+    if host.is_empty()
+        || host.starts_with('-')
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
+    {
+        return None;
+    }
+    let port = match port {
+        Some(p) => p.parse().ok()?,
+        None if scheme == "https" => 443,
+        None => 80,
+    };
+    Some((host, port))
+}
+
+/// A private, link-local or unique-local address: a LAN host, where macOS
+/// Local Network privacy applies. Loopback is not.
+fn is_lan(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v) => v.is_private() || v.is_link_local(),
+        std::net::IpAddr::V6(v) => {
+            if let Some(v4) = v.to_ipv4_mapped() {
+                return is_lan(std::net::IpAddr::V4(v4));
+            }
+            let first = v.segments()[0];
+            (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// What the install decides about the relay.
+enum RelayPlan {
+    Use(collector::Relay),
+    /// The host is not a LAN host (or the person said off): remove any relay.
+    Drop,
+    /// The host did not resolve: leave a loaded relay alone and say so.
+    Unknown,
+}
+
+/// Whether the collector must send through the relay: the endpoint's host
+/// resolves to a LAN address. `BEACON_SENDER_RELAY=on|off` overrides.
+fn needs_relay(endpoint: &str) -> Result<RelayPlan, String> {
+    let forced = std::env::var("BEACON_SENDER_RELAY").ok();
+    if let Some(v) = forced.as_deref() {
+        if !["on", "off", "auto"].contains(&v) {
+            return Err(format!("BEACON_SENDER_RELAY={v:?}: use on, off or auto"));
+        }
+    }
+    if forced.as_deref() == Some("on") && !endpoint.starts_with("https://") {
+        return Err("BEACON_SENDER_RELAY=on needs an https endpoint".into());
+    }
+    let Some((host, port)) = host_port(endpoint) else {
+        if forced.as_deref() == Some("on") {
+            return Err(format!(
+                "BEACON_SENDER_RELAY=on: cannot relay to {endpoint} (the host must be a plain hostname or IP)"
+            ));
+        }
+        return Ok(RelayPlan::Drop);
+    };
+    match forced.as_deref() {
+        Some("off") => return Ok(RelayPlan::Drop),
+        Some("on") => return Ok(RelayPlan::Use(collector::Relay { host, port })),
+        _ => {} // auto (any other value was refused above)
+    }
+    use std::net::ToSocketAddrs;
+    Ok(match (host.as_str(), port).to_socket_addrs() {
+        Err(_) => RelayPlan::Unknown,
+        Ok(mut addrs) => {
+            if addrs.any(|a| is_lan(a.ip())) {
+                RelayPlan::Use(collector::Relay { host, port })
+            } else {
+                RelayPlan::Drop
+            }
+        }
+    })
+}
+
 /// The record `install` keeps of what it wrote.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Record {
@@ -249,6 +341,15 @@ pub fn install(
             ),
         ));
     }
+    let mut plan = needs_relay(&endpoint).map_err(|e| fail(2, e))?;
+    if matches!(plan, RelayPlan::Unknown)
+        && (paths.relay_plist.exists() || agent::is_loaded(paths::RELAY_LABEL))
+    {
+        // A relay is already there and the name does not resolve now: keep using it.
+        if let Some((host, port)) = host_port(&endpoint) {
+            plan = RelayPlan::Use(collector::Relay { host, port });
+        }
+    }
     // The record goes first, so a failed run can be run again or uninstalled.
     let created = |key: &str, value: &str| {
         let was_ours = previous.as_ref().is_some_and(|r| match key {
@@ -274,7 +375,16 @@ pub fn install(
     ));
     std::fs::create_dir_all(paths.storage())
         .map_err(|e| partial(format!("cannot create {}: {e}", paths.storage().display())))?;
-    let config = collector::render(paths, &endpoint, tls.as_ref());
+    let relay = match &plan {
+        RelayPlan::Use(r) => Some(r.clone()),
+        RelayPlan::Drop | RelayPlan::Unknown => None,
+    };
+    // The collector names the real host and dials the relay's local port.
+    let via = relay.as_ref().map(|r| collector::Relay {
+        host: r.host.clone(),
+        port: paths::RELAY_PORT,
+    });
+    let config = collector::render(paths, &endpoint, tls.as_ref(), via.as_ref());
     util::write_atomic(&paths.config(), config.as_bytes()).map_err(partial)?;
     let config_arg = format!("--config={}", paths.config().display());
     let ran = util::run(
@@ -298,9 +408,38 @@ pub fn install(
         paths.config().display(),
         collector::REQUEST_CAP
     ));
+    // The relay first: the collector's first send needs it listening.
+    match &relay {
+        Some(r) => {
+            let plist = agent::render_relay(&r.host, r.port, &paths.log());
+            util::write_atomic(&paths.relay_plist, plist.as_bytes()).map_err(partial)?;
+            agent::load(&paths.relay_plist, paths::RELAY_LABEL).map_err(|e| {
+                partial(format!(
+                    "{e}\n(the relay listens on 127.0.0.1:{}; lsof -iTCP:{} -sTCP:LISTEN shows who holds it)",
+                    paths::RELAY_PORT,
+                    paths::RELAY_PORT
+                ))
+            })?;
+            say(&format!(
+                "beacon-sender: launchd agent {} loaded: 127.0.0.1:{} -> {}:{} (macOS Local Network privacy blocks an unsigned binary from the LAN under launchd; Apple's nc is not)",
+                paths::RELAY_LABEL,
+                paths::RELAY_PORT,
+                r.host,
+                r.port
+            ));
+        }
+        None => match plan {
+            RelayPlan::Unknown => say(&format!(
+                "beacon-sender: warning: cannot resolve {endpoint}; if it is on your LAN, run again with BEACON_SENDER_RELAY=on (launchd blocks an unsigned binary from the LAN)"
+            )),
+            RelayPlan::Drop | RelayPlan::Use(_) => {
+                remove_relay(paths).map_err(partial)?;
+            }
+        },
+    }
     let plist = agent::render(&otelcol, &paths.config(), &paths.log());
     util::write_atomic(&paths.agent_plist, plist.as_bytes()).map_err(partial)?;
-    agent::load(&paths.agent_plist).map_err(partial)?;
+    agent::load(&paths.agent_plist, paths::LABEL).map_err(partial)?;
     say(&format!(
         "beacon-sender: launchd agent {} loaded: {}",
         paths::LABEL,
@@ -324,6 +463,31 @@ pub fn install(
     Ok(())
 }
 
+/// Unload and delete the relay agent when there is one.
+fn remove_relay(paths: &Paths) -> Result<bool, String> {
+    if !paths.relay_plist.exists() && !agent::is_loaded(paths::RELAY_LABEL) {
+        return Ok(false);
+    }
+    agent::unload(paths::RELAY_LABEL)?;
+    if agent::is_loaded(paths::RELAY_LABEL) {
+        return Err(format!(
+            "the launchd agent {} is still loaded. Run: launchctl bootout gui/$(id -u)/{}",
+            paths::RELAY_LABEL,
+            paths::RELAY_LABEL
+        ));
+    }
+    if paths.relay_plist.exists() {
+        std::fs::remove_file(&paths.relay_plist)
+            .map_err(|e| format!("cannot remove {}: {e}", paths.relay_plist.display()))?;
+    }
+    util::remove_stale_temp(&paths.relay_plist);
+    say(&format!(
+        "beacon-sender: launchd agent {} unloaded and removed",
+        paths::RELAY_LABEL
+    ));
+    Ok(true)
+}
+
 /// `beacon-sender uninstall`: everything install wrote, settings included.
 /// The agent must be gone before anything else is removed.
 pub fn uninstall(paths: &Paths) -> Result<(), Failure> {
@@ -333,9 +497,9 @@ pub fn uninstall(paths: &Paths) -> Result<(), Failure> {
     }
     let record = read_record(paths);
     let mut did = false;
-    if paths.agent_plist.exists() || agent::is_loaded() {
-        agent::unload().map_err(|e| fail(1, e))?;
-        if agent::is_loaded() {
+    if paths.agent_plist.exists() || agent::is_loaded(paths::LABEL) {
+        agent::unload(paths::LABEL).map_err(|e| fail(1, e))?;
+        if agent::is_loaded(paths::LABEL) {
             return Err(fail(
                 1,
                 format!(
@@ -360,6 +524,7 @@ pub fn uninstall(paths: &Paths) -> Result<(), Failure> {
         did = true;
     }
     util::remove_stale_temp(&paths.agent_plist);
+    did |= remove_relay(paths).map_err(|e| fail(1, e))?;
     let settings_path = paths.settings();
     match &record {
         Ok(Some(r)) => {
@@ -422,6 +587,7 @@ pub fn status(paths: &Paths, managed: Result<(), managed::Conflict>) -> Result<V
         return Ok(json!({
             "state": "absent", "config": false,
             "agent": {"file": false, "loaded": false},
+            "relay": {"file": false, "loaded": false},
             "settings": false, "otelcol": null, "endpoint": null,
             "managed_conflict": managed.is_err(),
         }));
@@ -429,7 +595,9 @@ pub fn status(paths: &Paths, managed: Result<(), managed::Conflict>) -> Result<V
     let record = load_record(paths);
     let config = paths.config().is_file();
     let file = paths.agent_plist.is_file();
-    let loaded = agent::is_loaded();
+    let loaded = agent::is_loaded(paths::LABEL);
+    let relay_file = paths.relay_plist.is_file();
+    let relay_loaded = agent::is_loaded(paths::RELAY_LABEL);
     let endpoint = record.as_ref().map(|r| r.endpoint.clone());
     let current = settings::load(&paths.settings()).map_err(|e| fail(1, e))?;
     let settings_on = match (&endpoint, current) {
@@ -445,18 +613,25 @@ pub fn status(paths: &Paths, managed: Result<(), managed::Conflict>) -> Result<V
         .join(fetch::OTELCOL_VERSION)
         .join("otelcol-contrib")
         .is_file();
+    // A relay is optional: its file and its agent must agree, or it is partial.
     let parts = [config, file, loaded, settings_on];
-    let state = if parts.iter().all(|b| *b) && record.as_ref().is_some_and(|r| r.complete) {
-        "present"
-    } else if parts.iter().any(|b| *b) || record.is_some() {
-        "partial"
-    } else {
-        "absent"
-    };
+    // A config that sends to the relay's port needs the relay present.
+    let needs = std::fs::read_to_string(paths.config())
+        .is_ok_and(|c| c.contains(&format!("127.0.0.1:{}/", paths::RELAY_PORT)));
+    let relay_ok = relay_file == relay_loaded && (!needs || relay_file);
+    let state =
+        if parts.iter().all(|b| *b) && relay_ok && record.as_ref().is_some_and(|r| r.complete) {
+            "present"
+        } else if parts.iter().any(|b| *b) || relay_file || relay_loaded || record.is_some() {
+            "partial"
+        } else {
+            "absent"
+        };
     Ok(json!({
         "state": state,
         "config": config,
         "agent": {"file": file, "loaded": loaded},
+        "relay": {"file": relay_file, "loaded": relay_loaded},
         "settings": settings_on,
         "otelcol": if otelcol { Value::from(fetch::OTELCOL_VERSION) } else { Value::Null },
         "endpoint": endpoint,
@@ -489,12 +664,57 @@ mod tests {
     }
 
     #[test]
+    fn host_and_port_of_an_endpoint() {
+        assert_eq!(
+            host_port("https://b.example"),
+            Some(("b.example".into(), 443))
+        );
+        assert_eq!(
+            host_port("https://b.example:8443/x"),
+            Some(("b.example".into(), 8443))
+        );
+        assert_eq!(host_port("http://[::1]:4318"), Some(("::1".into(), 4318)));
+    }
+
+    #[test]
+    fn a_host_that_could_be_an_nc_option_is_refused() {
+        assert_eq!(host_port("https://-evil.example"), None);
+        assert_eq!(host_port("https://a b.example"), None);
+    }
+
+    #[test]
+    fn a_mapped_v4_address_is_judged_as_v4() {
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        assert!(is_lan(ip("::ffff:192.168.1.1")));
+        assert!(!is_lan(ip("::ffff:8.8.8.8")));
+    }
+
+    #[test]
+    fn only_lan_addresses_need_the_relay() {
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        for lan in [
+            "192.168.1.166",
+            "10.0.0.1",
+            "172.16.0.1",
+            "169.254.1.1",
+            "fd00::1",
+            "fe80::1",
+        ] {
+            assert!(is_lan(ip(lan)), "{lan}");
+        }
+        for not in ["127.0.0.1", "8.8.8.8", "::1", "2001:db8::1"] {
+            assert!(!is_lan(ip(not)), "{not}");
+        }
+    }
+
+    #[test]
     fn status_reports_a_managed_conflict() {
         let d = tempfile::tempdir().unwrap();
         let paths = Paths {
             state_dir: d.path().join("state"),
             claude_dir: d.path().join(".claude"),
             agent_plist: d.path().join("agent.plist"),
+            relay_plist: d.path().join("relay.plist"),
             managed_dir: d.path().join("managed"),
             managed_plists: vec![],
         };
