@@ -158,14 +158,20 @@ enum RelayPlan {
 /// Whether the collector must send through the relay: the endpoint's host
 /// resolves to a LAN address. `BEACON_SENDER_RELAY=on|off` overrides.
 fn needs_relay(endpoint: &str) -> Result<RelayPlan, String> {
+    let forced = std::env::var("BEACON_SENDER_RELAY").ok();
     let Some((host, port)) = host_port(endpoint) else {
+        if forced.as_deref() == Some("on") {
+            return Err(format!(
+                "BEACON_SENDER_RELAY=on: cannot relay to {endpoint} (the host must be a plain hostname or IP)"
+            ));
+        }
         return Ok(RelayPlan::Drop);
     };
-    match std::env::var("BEACON_SENDER_RELAY").as_deref() {
-        Ok("off") => return Ok(RelayPlan::Drop),
-        Ok("on") => return Ok(RelayPlan::Use(collector::Relay { host, port })),
-        Ok("auto") | Err(_) => {}
-        Ok(other) => {
+    match forced.as_deref() {
+        Some("off") => return Ok(RelayPlan::Drop),
+        Some("on") => return Ok(RelayPlan::Use(collector::Relay { host, port })),
+        Some("auto") | None => {}
+        Some(other) => {
             return Err(format!(
                 "BEACON_SENDER_RELAY={other:?}: use on, off or auto"
             ))
@@ -329,6 +335,13 @@ pub fn install(
             ),
         ));
     }
+    let mut plan = needs_relay(&endpoint).map_err(|e| fail(2, e))?;
+    if matches!(plan, RelayPlan::Unknown) && paths.relay_plist.exists() {
+        // A relay is already there and the name does not resolve now: keep using it.
+        if let Some((host, port)) = host_port(&endpoint) {
+            plan = RelayPlan::Use(collector::Relay { host, port });
+        }
+    }
     // The record goes first, so a failed run can be run again or uninstalled.
     let created = |key: &str, value: &str| {
         let was_ours = previous.as_ref().is_some_and(|r| match key {
@@ -354,10 +367,9 @@ pub fn install(
     ));
     std::fs::create_dir_all(paths.storage())
         .map_err(|e| partial(format!("cannot create {}: {e}", paths.storage().display())))?;
-    let plan = needs_relay(&endpoint).map_err(|e| fail(2, e))?;
     let relay = match &plan {
         RelayPlan::Use(r) => Some(r.clone()),
-        _ => None,
+        RelayPlan::Drop | RelayPlan::Unknown => None,
     };
     // The collector names the real host and dials the relay's local port.
     let via = relay.as_ref().map(|r| collector::Relay {
@@ -406,7 +418,7 @@ pub fn install(
             RelayPlan::Unknown => say(&format!(
                 "beacon-sender: warning: cannot resolve {endpoint}; if it is on your LAN, run again with BEACON_SENDER_RELAY=on (launchd blocks an unsigned binary from the LAN)"
             )),
-            _ => {
+            RelayPlan::Drop | RelayPlan::Use(_) => {
                 remove_relay(paths).map_err(partial)?;
             }
         },

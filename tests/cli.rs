@@ -228,6 +228,7 @@ mod macos {
         ]);
         assert_eq!(o.status.code(), Some(2));
         assert!(err(&o).contains("use on, off or auto"));
+        assert!(!fx.state().exists(), "nothing is written");
     }
 
     #[test]
