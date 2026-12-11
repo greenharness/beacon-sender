@@ -28,7 +28,7 @@ impl Fx {
         executable(
             &bin.join("launchctl"),
             &format!(
-                "#!/bin/sh\nd={d}\necho \"$@\" >> \"$d/launchctl.log\"\ncase \"$1\" in\n  bootstrap) [ -n \"$FAKE_BOOTSTRAP_FAIL\" ] && {{ echo 'Bootstrap failed: 5' >&2; exit 5; }}; if [ -s \"$d/lag\" ] && [ \"$(cat \"$d/lag\")\" -gt 0 ]; then echo 'Bootstrap failed: 5: Input/output error' >&2; exit 5; fi; touch \"$d/loaded\";;\n  bootout) [ -n \"$FAKE_BOOTOUT_FAIL\" ] && exit 5; [ -f \"$d/loaded\" ] || exit 3; rm -f \"$d/loaded\"; [ -n \"$FAKE_BOOTOUT_LAG\" ] && echo \"$FAKE_BOOTOUT_LAG\" > \"$d/lag\";;\n  print) if [ -s \"$d/lag\" ]; then n=$(cat \"$d/lag\"); if [ \"$n\" -gt 0 ]; then echo $((n-1)) > \"$d/lag\"; exit 0; fi; fi; [ -f \"$d/loaded\" ] || exit 113;;\nesac\nexit 0\n",
+                "#!/bin/sh\nd={d}\necho \"$@\" >> \"$d/launchctl.log\"\nfor a; do last=$a; done\ncase \"$last\" in *beacon-relay*) s=.relay;; *) s=;; esac\ncase \"$1\" in\n  bootstrap) [ -n \"$FAKE_BOOTSTRAP_FAIL\" ] && {{ echo 'Bootstrap failed: 5' >&2; exit 5; }}; if [ -s \"$d/lag\" ] && [ \"$(cat \"$d/lag\")\" -gt 0 ]; then echo 'Bootstrap failed: 5: Input/output error' >&2; exit 5; fi; touch \"$d/loaded$s\";;\n  bootout) [ -n \"$FAKE_BOOTOUT_FAIL\" ] && exit 5; [ -f \"$d/loaded$s\" ] || exit 3; rm -f \"$d/loaded$s\"; [ -n \"$FAKE_BOOTOUT_LAG\" ] && echo \"$FAKE_BOOTOUT_LAG\" > \"$d/lag\";;\n  print) if [ -s \"$d/lag\" ]; then n=$(cat \"$d/lag\"); if [ \"$n\" -gt 0 ]; then echo $((n-1)) > \"$d/lag\"; exit 0; fi; fi; [ -f \"$d/loaded$s\" ] || exit 113;;\nesac\nexit 0\n",
                 d = fx.dir.path().display()
             ),
         );
@@ -177,6 +177,46 @@ mod macos {
         let o = fx.run(&["uninstall"], &[]);
         assert_eq!(o.status.code(), Some(0));
         assert!(err(&o).contains("nothing installed"));
+    }
+
+    #[test]
+    fn a_lan_endpoint_goes_through_the_relay_and_uninstall_removes_it() {
+        let fx = Fx::new();
+        let relay = fx.p("home/Library/LaunchAgents/com.greenharness.beacon-relay.plist");
+        let on = [
+            ("BEACON_SENDER_ENDPOINT", "https://beacons.example"),
+            ("BEACON_SENDER_RELAY", "on"),
+        ];
+        let o = fx.install(&on);
+        assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+        let plist = std::fs::read_to_string(&relay).unwrap();
+        assert!(plist.contains("<string>/usr/bin/nc</string>"));
+        assert!(plist.contains("<string>beacons.example</string>"));
+        let config = std::fs::read_to_string(fx.state().join("collector.yaml")).unwrap();
+        assert!(config.contains(r#"logs_endpoint: "https://127.0.0.1:47443/v1/logs""#));
+        assert!(config.contains(r#"server_name_override: "beacons.example""#));
+        assert!(config.contains(r#"Host: "beacons.example""#));
+        assert!(fx.p("loaded.relay").exists());
+        assert_eq!(fx.status()["relay"]["loaded"], true);
+        assert_eq!(fx.status()["state"], "present");
+        // A reinstall that no longer needs the relay removes it.
+        let off = [
+            ("BEACON_SENDER_ENDPOINT", "https://beacons.example"),
+            ("BEACON_SENDER_RELAY", "off"),
+        ];
+        assert_eq!(fx.install(&off).status.code(), Some(0));
+        assert!(!relay.exists());
+        assert!(!fx.p("loaded.relay").exists());
+        let config = std::fs::read_to_string(fx.state().join("collector.yaml")).unwrap();
+        assert!(config.contains(r#"logs_endpoint: "https://beacons.example/v1/logs""#));
+        assert!(!config.contains("server_name_override"));
+        // Uninstall removes it too.
+        assert_eq!(fx.install(&on).status.code(), Some(0));
+        let o = fx.run(&["uninstall"], &[]);
+        assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+        assert!(!relay.exists());
+        assert!(!fx.p("loaded.relay").exists());
+        assert_eq!(fx.status()["state"], "absent");
     }
 
     #[test]

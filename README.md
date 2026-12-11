@@ -46,7 +46,15 @@ binary's output only once it exits, so the install is quiet for a while.
    - retries are unlimited.
 
    The config is checked with `otelcol-contrib validate`.
-6. It loads the launchd agent `com.greenharness.beacon-sender`.
+6. It loads the launchd agent `com.greenharness.beacon-sender`. When the
+   endpoint's host resolves to a private (LAN) address it first loads a
+   second agent, `com.greenharness.beacon-relay`: macOS Local Network privacy
+   refuses an unsigned binary run by launchd (errno 65, "no route to host"),
+   and Apple's `/usr/bin/nc` is exempt. The relay listens on
+   `127.0.0.1:47443` and runs `nc host port` for each connection; the
+   collector sends there with the real host as TLS server name and `Host`
+   header, so TLS stays end to end. `BEACON_SENDER_RELAY=on|off` overrides
+   the detection.
 7. Last, it writes `GREENBELAY_BEACONS=on` and
    `GREENBELAY_BEACONS_ENDPOINT` into `~/.claude/settings.json` (or
    `$CLAUDE_CONFIG_DIR`).

@@ -6,6 +6,11 @@ use std::path::{Path, PathBuf};
 /// The launchd label, global to the user's session whatever `HOME` says.
 pub const LABEL: &str = "com.greenharness.beacon-sender";
 
+/// The relay agent's label (see `agent::render_relay`).
+pub const RELAY_LABEL: &str = "com.greenharness.beacon-relay";
+/// The loopback port the relay listens on.
+pub const RELAY_PORT: u16 = 47443;
+
 /// The system directory Claude Code reads managed settings files from.
 pub const MANAGED_DIR: &str = "/Library/Application Support/ClaudeCode";
 /// The MDM managed-preferences directory.
@@ -21,6 +26,8 @@ pub struct Paths {
     pub claude_dir: PathBuf,
     /// `~/Library/LaunchAgents/<label>.plist`.
     pub agent_plist: PathBuf,
+    /// `~/Library/LaunchAgents/<relay label>.plist`.
+    pub relay_plist: PathBuf,
     /// The directory of managed settings files.
     pub managed_dir: PathBuf,
     /// The MDM plists that may hold managed settings.
@@ -51,6 +58,7 @@ impl Paths {
             state_dir: state_root.join("beacon-sender"),
             claude_dir,
             agent_plist: home.join(format!("Library/LaunchAgents/{LABEL}.plist")),
+            relay_plist: home.join(format!("Library/LaunchAgents/{RELAY_LABEL}.plist")),
             managed_dir: PathBuf::from(MANAGED_DIR),
             managed_plists,
         })
