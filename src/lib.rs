@@ -117,6 +117,15 @@ fn host_port(endpoint: &str) -> Option<(String, u16)> {
             None => (authority.to_string(), None),
         }
     };
+    // The host reaches nc's argv: hostname or IP characters only, never a flag.
+    if host.is_empty()
+        || host.starts_with('-')
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
+    {
+        return None;
+    }
     let port = match port {
         Some(p) => p.parse().ok()?,
         None if scheme == "https" => 443,
@@ -137,21 +146,42 @@ fn is_lan(ip: std::net::IpAddr) -> bool {
     }
 }
 
-/// The relay the collector must send through: the endpoint's host resolves to
-/// a LAN address. `BEACON_SENDER_RELAY=on|off` overrides.
-fn needs_relay(endpoint: &str) -> Option<collector::Relay> {
-    let (host, port) = host_port(endpoint)?;
+/// What the install decides about the relay.
+enum RelayPlan {
+    Use(collector::Relay),
+    /// The host is not a LAN host (or the person said off): remove any relay.
+    Drop,
+    /// The host did not resolve: leave a loaded relay alone and say so.
+    Unknown,
+}
+
+/// Whether the collector must send through the relay: the endpoint's host
+/// resolves to a LAN address. `BEACON_SENDER_RELAY=on|off` overrides.
+fn needs_relay(endpoint: &str) -> Result<RelayPlan, String> {
+    let Some((host, port)) = host_port(endpoint) else {
+        return Ok(RelayPlan::Drop);
+    };
     match std::env::var("BEACON_SENDER_RELAY").as_deref() {
-        Ok("off") => return None,
-        Ok("on") => return Some(collector::Relay { host, port }),
-        _ => {}
+        Ok("off") => return Ok(RelayPlan::Drop),
+        Ok("on") => return Ok(RelayPlan::Use(collector::Relay { host, port })),
+        Ok("auto") | Err(_) => {}
+        Ok(other) => {
+            return Err(format!(
+                "BEACON_SENDER_RELAY={other:?}: use on, off or auto"
+            ))
+        }
     }
     use std::net::ToSocketAddrs;
-    let lan = (host.as_str(), port)
-        .to_socket_addrs()
-        .ok()?
-        .any(|a| is_lan(a.ip()));
-    lan.then_some(collector::Relay { host, port })
+    Ok(match (host.as_str(), port).to_socket_addrs() {
+        Err(_) => RelayPlan::Unknown,
+        Ok(mut addrs) => {
+            if addrs.any(|a| is_lan(a.ip())) {
+                RelayPlan::Use(collector::Relay { host, port })
+            } else {
+                RelayPlan::Drop
+            }
+        }
+    })
 }
 
 /// The record `install` keeps of what it wrote.
@@ -324,7 +354,11 @@ pub fn install(
     ));
     std::fs::create_dir_all(paths.storage())
         .map_err(|e| partial(format!("cannot create {}: {e}", paths.storage().display())))?;
-    let relay = needs_relay(&endpoint);
+    let plan = needs_relay(&endpoint).map_err(|e| fail(2, e))?;
+    let relay = match &plan {
+        RelayPlan::Use(r) => Some(r.clone()),
+        _ => None,
+    };
     // The collector names the real host and dials the relay's local port.
     let via = relay.as_ref().map(|r| collector::Relay {
         host: r.host.clone(),
@@ -357,7 +391,7 @@ pub fn install(
     // The relay first: the collector's first send needs it listening.
     match &relay {
         Some(r) => {
-            let plist = agent::render_relay(&r.host, r.port);
+            let plist = agent::render_relay(&r.host, r.port, &paths.log());
             util::write_atomic(&paths.relay_plist, plist.as_bytes()).map_err(partial)?;
             agent::load(&paths.relay_plist, paths::RELAY_LABEL).map_err(partial)?;
             say(&format!(
@@ -368,9 +402,14 @@ pub fn install(
                 r.port
             ));
         }
-        None => {
-            remove_relay(paths).map_err(partial)?;
-        }
+        None => match plan {
+            RelayPlan::Unknown => say(&format!(
+                "beacon-sender: warning: cannot resolve {endpoint}; if it is on your LAN, run again with BEACON_SENDER_RELAY=on (launchd blocks an unsigned binary from the LAN)"
+            )),
+            _ => {
+                remove_relay(paths).map_err(partial)?;
+            }
+        },
     }
     let plist = agent::render(&otelcol, &paths.config(), &paths.log());
     util::write_atomic(&paths.agent_plist, plist.as_bytes()).map_err(partial)?;
@@ -522,6 +561,7 @@ pub fn status(paths: &Paths, managed: Result<(), managed::Conflict>) -> Result<V
         return Ok(json!({
             "state": "absent", "config": false,
             "agent": {"file": false, "loaded": false},
+            "relay": {"file": false, "loaded": false},
             "settings": false, "otelcol": null, "endpoint": null,
             "managed_conflict": managed.is_err(),
         }));
@@ -549,7 +589,10 @@ pub fn status(paths: &Paths, managed: Result<(), managed::Conflict>) -> Result<V
         .is_file();
     // A relay is optional: its file and its agent must agree, or it is partial.
     let parts = [config, file, loaded, settings_on];
-    let relay_ok = relay_file == relay_loaded;
+    // A config that sends to the relay's port needs the relay present.
+    let needs = std::fs::read_to_string(paths.config())
+        .is_ok_and(|c| c.contains(&format!("127.0.0.1:{}/", paths::RELAY_PORT)));
+    let relay_ok = relay_file == relay_loaded && (!needs || relay_file);
     let state =
         if parts.iter().all(|b| *b) && relay_ok && record.as_ref().is_some_and(|r| r.complete) {
             "present"
@@ -605,6 +648,12 @@ mod tests {
             Some(("b.example".into(), 8443))
         );
         assert_eq!(host_port("http://[::1]:4318"), Some(("::1".into(), 4318)));
+    }
+
+    #[test]
+    fn a_host_that_could_be_an_nc_option_is_refused() {
+        assert_eq!(host_port("https://-evil.example"), None);
+        assert_eq!(host_port("https://a b.example"), None);
     }
 
     #[test]

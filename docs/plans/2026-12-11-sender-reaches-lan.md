@@ -37,6 +37,17 @@ mTLS stay end to end between the collector and the bridge.
 Uninstall removes the relay agent; status reports it; a reinstall to a public
 endpoint removes a relay left by an earlier install.
 
+`BEACON_SENDER_RELAY=on|off|auto` overrides the detection; a host that does
+not resolve leaves a loaded relay alone and warns.
+
+## Verification
+
+Input: `beacon-sender install` of this build on the Mac, to
+`https://beacon.daddyshome.fr` (192.168.1.166), launchd running both agents.
+Expected: no `no route to host` in `collector.log`; the collector holds
+established connections to 192.168.1.166:443 through 127.0.0.1:47443.
+Actual (2026-12-11): both observed, 0 new errors after the restart.
+
 ## Code review
 
 - beacon-sender: backend, lang:rust, unix

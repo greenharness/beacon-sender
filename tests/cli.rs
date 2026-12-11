@@ -220,6 +220,17 @@ mod macos {
     }
 
     #[test]
+    fn a_bad_relay_override_is_usage() {
+        let fx = Fx::new();
+        let o = fx.install(&[
+            ("BEACON_SENDER_ENDPOINT", "https://beacons.example"),
+            ("BEACON_SENDER_RELAY", "maybe"),
+        ]);
+        assert_eq!(o.status.code(), Some(2));
+        assert!(err(&o).contains("use on, off or auto"));
+    }
+
+    #[test]
     fn uninstall_leaves_a_value_the_person_had_already_set() {
         let fx = Fx::new();
         std::fs::create_dir_all(fx.p("home/.claude")).unwrap();

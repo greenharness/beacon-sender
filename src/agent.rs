@@ -54,8 +54,9 @@ pub fn render(otelcol: &Path, config: &Path, log: &Path) -> String {
 /// connection, to `host:port`. macOS Local Network privacy refuses an unsigned
 /// binary that launchd runs (errno 65 on a LAN address, t81) but not an Apple
 /// platform binary, so the collector reaches the LAN through this.
-pub fn render_relay(host: &str, port: u16) -> String {
+pub fn render_relay(host: &str, port: u16, log: &Path) -> String {
     let (host, port) = (xml(host), port);
+    let log = xml(&log.to_string_lossy());
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -66,9 +67,12 @@ pub fn render_relay(host: &str, port: u16) -> String {
   <key>ProgramArguments</key>
   <array>
     <string>/usr/bin/nc</string>
+    <string>--</string>
     <string>{host}</string>
     <string>{port}</string>
   </array>
+  <key>StandardErrorPath</key>
+  <string>{log}</string>
   <key>inetdCompatibility</key>
   <dict>
     <key>Wait</key>
@@ -165,9 +169,9 @@ mod tests {
 
     #[test]
     fn the_relay_plist_listens_on_loopback_and_runs_nc() {
-        let p = render_relay("b.example", 443);
+        let p = render_relay("b.example", 443, Path::new("/s/collector.log"));
         assert!(p.contains("<string>com.greenharness.beacon-relay</string>"));
-        assert!(p.contains("<string>/usr/bin/nc</string>\n    <string>b.example</string>\n    <string>443</string>"));
+        assert!(p.contains("<string>/usr/bin/nc</string>\n    <string>--</string>\n    <string>b.example</string>\n    <string>443</string>"));
         assert!(p.contains("<string>127.0.0.1</string>"));
         assert!(p.contains("<string>47443</string>"));
         assert!(p.contains("<key>Wait</key>\n    <false/>"));
