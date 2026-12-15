@@ -34,12 +34,12 @@ impl Fx {
             ),
         );
         // systemd stand-in: logs each call; enable --now marks the unit active,
-        // disable --now clears it; FAKE_ENABLE_FAIL and FAKE_NO_USER_MANAGER
+        // disable --now clears it, per unit name; FAKE_ENABLE_FAIL and FAKE_NO_USER_MANAGER
         // make enable and show-environment fail.
         executable(
             &bin.join("systemctl"),
             &format!(
-                "#!/bin/sh\nd={d}\necho \"$@\" >> \"$d/systemctl.log\"\nshift\ncase \"$1\" in\n  show-environment) [ -n \"$FAKE_NO_USER_MANAGER\" ] && {{ echo 'Failed to connect to bus' >&2; exit 1; }};;\n  enable) [ -n \"$FAKE_ENABLE_FAIL\" ] && {{ echo 'Failed to enable unit' >&2; exit 1; }}; touch \"$d/active\";;\n  disable) rm -f \"$d/active\";;\n  is-active) [ -f \"$d/active\" ] || exit 3;;\nesac\nexit 0\n",
+                "#!/bin/sh\nd={d}\necho \"$@\" >> \"$d/systemctl.log\"\nshift\nfor a; do last=$a; done\nu=$(basename \"$last\")\ncase \"$1\" in\n  show-environment) [ -n \"$FAKE_NO_USER_MANAGER\" ] && {{ echo 'Failed to connect to bus' >&2; exit 1; }};;\n  enable) [ -n \"$FAKE_ENABLE_FAIL\" ] && {{ echo 'Failed to enable unit' >&2; exit 1; }}; touch \"$d/active.$u\";;\n  disable) rm -f \"$d/active.$u\";;\n  show) if [ -f \"$d/active.$u\" ]; then echo active; else echo inactive; fi;;\nesac\nexit 0\n",
                 d = fx.dir.path().display()
             ),
         );
@@ -476,7 +476,11 @@ mod linux {
         assert!(unit.contains("ExecStart="), "{unit}");
         assert!(unit.contains("--feature-gates=+stanza.synchronousLogEmitter"));
         assert!(unit.contains("Restart=always"));
-        assert!(fx.p("active").exists(), "the unit is enabled and started");
+        assert!(
+            fx.p("active.com.greenharness.beacon-sender.service")
+                .exists(),
+            "the unit is enabled and started"
+        );
         let log = std::fs::read_to_string(fx.p("systemctl.log")).unwrap();
         assert!(
             log.contains(&format!("--user enable --now {}", fx.unit().display())),
@@ -496,6 +500,7 @@ mod linux {
         assert_eq!(st["state"], "present");
         assert_eq!(st["agent"]["loaded"], true);
         assert_eq!(st["relay"]["file"], false);
+        assert_eq!(st["relay"]["loaded"], false);
     }
 
     #[test]
@@ -519,7 +524,9 @@ mod linux {
         assert_eq!(o.status.code(), Some(0), "{}", err(&o));
         assert!(!fx.unit().exists());
         assert!(!fx.state().exists());
-        assert!(!fx.p("active").exists());
+        assert!(!fx
+            .p("active.com.greenharness.beacon-sender.service")
+            .exists());
         assert_eq!(fx.settings(), serde_json::json!({"env":{"KEEP":"1"}}));
         assert_eq!(fx.status()["state"], "absent");
         let o = fx.run(&["uninstall"], &[]);

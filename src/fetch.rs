@@ -247,6 +247,19 @@ mod tests {
     }
 
     #[test]
+    fn this_machines_pin_is_found() {
+        let (asset, _) = pin().unwrap();
+        let os = match std::env::consts::OS {
+            "macos" => "darwin",
+            other => other,
+        };
+        assert!(asset.starts_with(os), "{asset}");
+        for want in ["linux_amd64", "linux_arm64", "darwin_amd64", "darwin_arm64"] {
+            assert!(PINS.iter().any(|(_, _, a, _)| *a == want), "{want}");
+        }
+    }
+
+    #[test]
     fn every_pin_is_a_sha256() {
         for (_, _, _, sha) in PINS {
             assert_eq!(sha.len(), 64);

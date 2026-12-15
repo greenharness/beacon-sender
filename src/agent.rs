@@ -270,8 +270,10 @@ pub fn load(plist: &Path, label: &str) -> Result<(), String> {
 /// Whether launchd knows the label, through `launchctl print`.
 pub fn is_loaded(label: &str) -> bool {
     if cfg!(target_os = "linux") {
-        return systemctl(&["is-active", "--quiet", &unit(label)])
-            .map(|r| r.ok())
+        // Loaded means started and not stopped: a unit between restarts
+        // ("activating") still counts, `is-active` would say no.
+        return systemctl(&["show", "--property=ActiveState", "--value", &unit(label)])
+            .map(|r| r.ok() && matches!(r.stdout.trim(), "active" | "activating" | "reloading"))
             .unwrap_or(false);
     }
     let Ok(service) = service(label) else {
