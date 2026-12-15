@@ -23,7 +23,7 @@ beacons, or "every machine" is false.
   `~/.config/systemd/user/com.greenharness.beacon-sender.service`
   (`$XDG_CONFIG_HOME`), enabled by its absolute path with `systemctl --user
   enable --now` (the user manager has its own HOME), and counted loaded while
-  its ActiveState is active or activating. `ExecStart` is the pinned
+  its ActiveState is active, activating or reloading. `ExecStart` is the pinned
   otelcol-contrib with the same config and feature gate; `Restart=always`;
   output appended to the collector log.
 - No relay: macOS Local Network privacy has no Linux counterpart, so

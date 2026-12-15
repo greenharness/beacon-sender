@@ -39,7 +39,7 @@ impl Fx {
         executable(
             &bin.join("systemctl"),
             &format!(
-                "#!/bin/sh\nd={d}\necho \"$@\" >> \"$d/systemctl.log\"\nshift\nfor a; do last=$a; done\nu=$(basename \"$last\")\ncase \"$1\" in\n  show-environment) [ -n \"$FAKE_NO_USER_MANAGER\" ] && {{ echo 'Failed to connect to bus' >&2; exit 1; }};;\n  enable) [ -n \"$FAKE_ENABLE_FAIL\" ] && {{ echo 'Failed to enable unit' >&2; exit 1; }}; touch \"$d/active.$u\";;\n  disable) rm -f \"$d/active.$u\";;\n  show) if [ -f \"$d/active.$u\" ]; then echo active; else echo inactive; fi;;\nesac\nexit 0\n",
+                "#!/bin/sh\nd={d}\necho \"$@\" >> \"$d/systemctl.log\"\nshift\nfor a; do last=$a; done\nu=$(basename \"$last\")\ncase \"$1\" in\n  show-environment) [ -n \"$FAKE_NO_USER_MANAGER\" ] && {{ echo 'Failed to connect to bus' >&2; exit 1; }};;\n  enable) [ -n \"$FAKE_ENABLE_FAIL\" ] && {{ echo 'Failed to enable unit' >&2; exit 1; }}; touch \"$d/active.$u\";;\n  disable) [ -n \"$FAKE_DISABLE_FAIL\" ] && exit 1; rm -f \"$d/active.$u\";;\n  show) if [ -f \"$d/active.$u\" ]; then echo \"${{FAKE_ACTIVE_STATE:-active}}\"; else echo inactive; fi;;\nesac\nexit 0\n",
                 d = fx.dir.path().display()
             ),
         );
@@ -586,5 +586,35 @@ mod linux {
         let s = fx.status();
         assert_eq!(s["state"], "absent");
         assert_eq!(s["managed_conflict"], false);
+    }
+
+    #[test]
+    fn a_unit_between_restarts_still_counts_as_loaded() {
+        let fx = Fx::new();
+        assert_eq!(fx.install(EP).status.code(), Some(0));
+        let o = fx.run(&["status"], &[("FAKE_ACTIVE_STATE", "activating")]);
+        let st: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(st["agent"]["loaded"], true);
+        assert_eq!(st["state"], "present");
+        let o = fx.run(&["status"], &[("FAKE_ACTIVE_STATE", "failed")]);
+        let st: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(st["state"], "partial");
+    }
+
+    #[test]
+    fn uninstall_keeps_everything_while_the_unit_stays_loaded() {
+        let fx = Fx::new();
+        assert_eq!(fx.install(EP).status.code(), Some(0));
+        let o = fx.run(&["uninstall"], &[("FAKE_DISABLE_FAIL", "1")]);
+        assert_eq!(o.status.code(), Some(1));
+        assert!(
+            err(&o).contains("still loaded; nothing else was removed"),
+            "{}",
+            err(&o)
+        );
+        assert!(fx.unit().is_file() && fx.state().is_dir());
+        assert_eq!(fx.settings()["env"]["GREENBELAY_BEACONS"], "on");
+        assert_eq!(fx.run(&["uninstall"], &[]).status.code(), Some(0));
+        assert_eq!(fx.status()["state"], "absent");
     }
 }
