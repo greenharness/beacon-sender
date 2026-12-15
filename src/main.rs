@@ -16,12 +16,12 @@ usage:
   beacon-sender --version
 
 install   fetches otelcol-contrib (pinned), writes the collector config, loads a
-          launchd agent, and turns beacons on in your Claude Code user settings.
+          launchd agent (macOS) or systemd user unit (Linux), and turns beacons on in your Claude Code user settings.
           Refused where managed settings set or forbid a beacon endpoint.
           The endpoint comes from --endpoint, else BEACON_SENDER_ENDPOINT; the
           client certificate from --client-cert/--client-key, else
           BEACON_SENDER_CLIENT_CERT/BEACON_SENDER_CLIENT_KEY.
-uninstall removes the agent, the config, the queue and the two settings keys.
+uninstall removes the agent or unit, the config, the queue and the two settings keys.
 status    prints JSON: state present, absent or partial.
 
 exit: 0 done, 1 failed, 2 usage, 3 refused

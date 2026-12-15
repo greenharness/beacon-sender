@@ -46,9 +46,6 @@ fn fail(code: u8, message: impl Into<String>) -> Failure {
     }
 }
 
-pub const LINUX_REFUSAL: &str =
-    "not supported on Linux yet (macOS only in 0.1.0); nothing was written";
-
 /// What `install` was given.
 #[derive(Debug, Default, Clone)]
 pub struct InstallArgs {
@@ -161,6 +158,14 @@ enum RelayPlan {
 /// Whether the collector must send through the relay: the endpoint's host
 /// resolves to a LAN address. `BEACON_SENDER_RELAY=on|off` overrides.
 fn needs_relay(endpoint: &str) -> Result<RelayPlan, String> {
+    if cfg!(target_os = "linux") {
+        // Local Network privacy is macOS's; nothing on Linux needs a relay.
+        return match std::env::var("BEACON_SENDER_RELAY").ok().as_deref() {
+            Some("on") => Err("BEACON_SENDER_RELAY=on: the relay is for macOS only".into()),
+            Some("off" | "auto") | None => Ok(RelayPlan::Drop),
+            Some(v) => Err(format!("BEACON_SENDER_RELAY={v:?}: use on, off or auto")),
+        };
+    }
     let forced = std::env::var("BEACON_SENDER_RELAY").ok();
     if let Some(v) = forced.as_deref() {
         if !["on", "off", "auto"].contains(&v) {
@@ -216,7 +221,7 @@ impl Record {
                 "values": { BEACONS: "on", ENDPOINT: self.endpoint },
                 "created": { BEACONS: self.created_beacons, ENDPOINT: self.created_endpoint },
             },
-            "agent": paths.agent_plist.to_string_lossy(),
+            "agent": paths.agent_file.to_string_lossy(),
             "config": paths.config().to_string_lossy(),
             "otelcol": {
                 "version": fetch::OTELCOL_VERSION,
@@ -296,9 +301,6 @@ pub fn install(
     args: InstallArgs,
     managed: Result<(), managed::Conflict>,
 ) -> Result<(), Failure> {
-    if cfg!(target_os = "linux") {
-        return Err(fail(1, LINUX_REFUSAL));
-    }
     managed.map_err(|c| fail(3, c.message()))?;
     let endpoint = args.endpoint.as_deref().ok_or_else(|| {
         fail(
@@ -327,6 +329,7 @@ pub fn install(
             ))
         }
     };
+    agent::preflight().map_err(|e| fail(1, format!("{e}; nothing was written")))?;
     let settings_path = paths.settings();
     let current = settings::load(&settings_path)
         .map_err(|e| fail(1, e))?
@@ -343,7 +346,7 @@ pub fn install(
     }
     let mut plan = needs_relay(&endpoint).map_err(|e| fail(2, e))?;
     if matches!(plan, RelayPlan::Unknown)
-        && (paths.relay_plist.exists() || agent::is_loaded(paths::RELAY_LABEL))
+        && (paths.relay_file.exists() || agent::is_loaded(paths::RELAY_LABEL))
     {
         // A relay is already there and the name does not resolve now: keep using it.
         if let Some((host, port)) = host_port(&endpoint) {
@@ -412,8 +415,8 @@ pub fn install(
     match &relay {
         Some(r) => {
             let plist = agent::render_relay(&r.host, r.port, &paths.log());
-            util::write_atomic(&paths.relay_plist, plist.as_bytes()).map_err(partial)?;
-            agent::load(&paths.relay_plist, paths::RELAY_LABEL).map_err(|e| {
+            util::write_atomic(&paths.relay_file, plist.as_bytes()).map_err(partial)?;
+            agent::load(&paths.relay_file, paths::RELAY_LABEL).map_err(|e| {
                 partial(format!(
                     "{e}\n(the relay listens on 127.0.0.1:{}; lsof -iTCP:{} -sTCP:LISTEN shows who holds it)",
                     paths::RELAY_PORT,
@@ -437,13 +440,18 @@ pub fn install(
             }
         },
     }
-    let plist = agent::render(&otelcol, &paths.config(), &paths.log());
-    util::write_atomic(&paths.agent_plist, plist.as_bytes()).map_err(partial)?;
-    agent::load(&paths.agent_plist, paths::LABEL).map_err(partial)?;
+    let plist = if cfg!(target_os = "linux") {
+        agent::render_unit(&otelcol, &paths.config(), &paths.log())
+    } else {
+        agent::render(&otelcol, &paths.config(), &paths.log())
+    };
+    util::write_atomic(&paths.agent_file, plist.as_bytes()).map_err(partial)?;
+    agent::load(&paths.agent_file, paths::LABEL).map_err(partial)?;
     say(&format!(
-        "beacon-sender: launchd agent {} loaded: {}",
+        "beacon-sender: {} {} loaded: {}",
+        agent::manager(),
         paths::LABEL,
-        paths.agent_plist.display()
+        paths.agent_file.display()
     ));
     // Settings last: beacons turn on only once the sender runs.
     let wanted = [(BEACONS, "on"), (ENDPOINT, endpoint.as_str())];
@@ -465,24 +473,27 @@ pub fn install(
 
 /// Unload and delete the relay agent when there is one.
 fn remove_relay(paths: &Paths) -> Result<bool, String> {
-    if !paths.relay_plist.exists() && !agent::is_loaded(paths::RELAY_LABEL) {
+    if !paths.relay_file.exists() && !agent::is_loaded(paths::RELAY_LABEL) {
         return Ok(false);
     }
     agent::unload(paths::RELAY_LABEL)?;
     if agent::is_loaded(paths::RELAY_LABEL) {
         return Err(format!(
-            "the launchd agent {} is still loaded. Run: launchctl bootout gui/$(id -u)/{}",
+            "the {} {} is still loaded. Run: {}",
+            agent::manager(),
             paths::RELAY_LABEL,
-            paths::RELAY_LABEL
+            agent::stop_hint(paths::RELAY_LABEL)
         ));
     }
-    if paths.relay_plist.exists() {
-        std::fs::remove_file(&paths.relay_plist)
-            .map_err(|e| format!("cannot remove {}: {e}", paths.relay_plist.display()))?;
+    if paths.relay_file.exists() {
+        std::fs::remove_file(&paths.relay_file)
+            .map_err(|e| format!("cannot remove {}: {e}", paths.relay_file.display()))?;
     }
-    util::remove_stale_temp(&paths.relay_plist);
+    util::remove_stale_temp(&paths.relay_file);
+    agent::forget();
     say(&format!(
-        "beacon-sender: launchd agent {} unloaded and removed",
+        "beacon-sender: {} {} unloaded and removed",
+        agent::manager(),
         paths::RELAY_LABEL
     ));
     Ok(true)
@@ -491,39 +502,38 @@ fn remove_relay(paths: &Paths) -> Result<bool, String> {
 /// `beacon-sender uninstall`: everything install wrote, settings included.
 /// The agent must be gone before anything else is removed.
 pub fn uninstall(paths: &Paths) -> Result<(), Failure> {
-    if cfg!(target_os = "linux") {
-        say("beacon-sender: nothing installed");
-        return Ok(());
-    }
     let record = read_record(paths);
     let mut did = false;
-    if paths.agent_plist.exists() || agent::is_loaded(paths::LABEL) {
+    if paths.agent_file.exists() || agent::is_loaded(paths::LABEL) {
         agent::unload(paths::LABEL).map_err(|e| fail(1, e))?;
         if agent::is_loaded(paths::LABEL) {
             return Err(fail(
                 1,
                 format!(
-                    "the launchd agent {} is still loaded; nothing else was removed. Run: launchctl bootout gui/$(id -u)/{}, then beacon-sender uninstall",
+                    "the {} {} is still loaded; nothing else was removed. Run: {}, then beacon-sender uninstall",
+                    agent::manager(),
                     paths::LABEL,
-                    paths::LABEL
+                    agent::stop_hint(paths::LABEL)
                 ),
             ));
         }
-        if paths.agent_plist.exists() {
-            std::fs::remove_file(&paths.agent_plist).map_err(|e| {
+        if paths.agent_file.exists() {
+            std::fs::remove_file(&paths.agent_file).map_err(|e| {
                 fail(
                     1,
-                    format!("cannot remove {}: {e}", paths.agent_plist.display()),
+                    format!("cannot remove {}: {e}", paths.agent_file.display()),
                 )
             })?;
         }
+        agent::forget();
         say(&format!(
-            "beacon-sender: launchd agent {} unloaded and removed",
+            "beacon-sender: {} {} unloaded and removed",
+            agent::manager(),
             paths::LABEL
         ));
         did = true;
     }
-    util::remove_stale_temp(&paths.agent_plist);
+    util::remove_stale_temp(&paths.agent_file);
     did |= remove_relay(paths).map_err(|e| fail(1, e))?;
     let settings_path = paths.settings();
     match &record {
@@ -583,20 +593,11 @@ pub fn uninstall(paths: &Paths) -> Result<(), Failure> {
 
 /// `beacon-sender status`: the JSON grh reads (`state`).
 pub fn status(paths: &Paths, managed: Result<(), managed::Conflict>) -> Result<Value, Failure> {
-    if cfg!(target_os = "linux") {
-        return Ok(json!({
-            "state": "absent", "config": false,
-            "agent": {"file": false, "loaded": false},
-            "relay": {"file": false, "loaded": false},
-            "settings": false, "otelcol": null, "endpoint": null,
-            "managed_conflict": managed.is_err(),
-        }));
-    }
     let record = load_record(paths);
     let config = paths.config().is_file();
-    let file = paths.agent_plist.is_file();
+    let file = paths.agent_file.is_file();
     let loaded = agent::is_loaded(paths::LABEL);
-    let relay_file = paths.relay_plist.is_file();
+    let relay_file = paths.relay_file.is_file();
     let relay_loaded = agent::is_loaded(paths::RELAY_LABEL);
     let endpoint = record.as_ref().map(|r| r.endpoint.clone());
     let current = settings::load(&paths.settings()).map_err(|e| fail(1, e))?;
@@ -713,8 +714,8 @@ mod tests {
         let paths = Paths {
             state_dir: d.path().join("state"),
             claude_dir: d.path().join(".claude"),
-            agent_plist: d.path().join("agent.plist"),
-            relay_plist: d.path().join("relay.plist"),
+            agent_file: d.path().join("agent.plist"),
+            relay_file: d.path().join("relay.plist"),
             managed_dir: d.path().join("managed"),
             managed_plists: vec![],
         };

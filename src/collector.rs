@@ -138,8 +138,8 @@ mod tests {
         Paths {
             state_dir: PathBuf::from("/s/beacon-sender"),
             claude_dir: PathBuf::from("/h/.claude"),
-            agent_plist: PathBuf::from("/h/Library/LaunchAgents/x.plist"),
-            relay_plist: PathBuf::from("/h/Library/LaunchAgents/r.plist"),
+            agent_file: PathBuf::from("/h/Library/LaunchAgents/x.plist"),
+            relay_file: PathBuf::from("/h/Library/LaunchAgents/r.plist"),
             managed_dir: PathBuf::from("/m"),
             managed_plists: vec![],
         }

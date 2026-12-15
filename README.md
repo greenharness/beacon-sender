@@ -46,7 +46,13 @@ binary's output only once it exits, so the install is quiet for a while.
    - retries are unlimited.
 
    The config is checked with `otelcol-contrib validate`.
-6. It loads the launchd agent `com.greenharness.beacon-sender`. When the
+6. It loads the launchd agent `com.greenharness.beacon-sender`. On Linux it
+   writes the systemd user unit `com.greenharness.beacon-sender.service`
+   under `~/.config/systemd/user/` (`$XDG_CONFIG_HOME`) and runs
+   `systemctl --user enable --now` on it; before step 3 it checks that
+   `systemctl --user show-environment` answers, and refuses with nothing
+   written when it does not. Linux reads managed settings from
+   `/etc/claude-code/` and has no relay. On macOS, when the
    endpoint's host resolves to a private (LAN) address it first loads a
    second agent, `com.greenharness.beacon-relay`: macOS Local Network privacy
    refuses an unsigned binary run by launchd (errno 65, "no route to host"),
@@ -86,7 +92,9 @@ It exits 0 in every state.
 
 ## Limits in 0.1.0
 
-- macOS only. On Linux, `install` exits 1 and `status` reads `absent`.
+- Linux (0.2.0) is tested against a fake `systemctl` on CI, not against a
+  real systemd user session. The unit runs only while you are logged in,
+  unless you run `loginctl enable-linger $USER`; `install` does not do that.
 - Only the x86_64 macOS path has run end to end. The arm64 otelcol pin is
   checked, but it has not been run.
 - Server-managed settings (claude.ai console) leave no local file, so they
