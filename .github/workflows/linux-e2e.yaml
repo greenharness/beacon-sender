@@ -1,0 +1,41 @@
+name: linux-e2e
+on:
+  push:
+    branches: ["prog/blue-factory/t92-linux-e2e"]
+  workflow_dispatch:
+jobs:
+  grh-install:
+    runs-on: ubuntu-latest
+    steps:
+      - name: a systemd user session
+        run: |
+          sudo loginctl enable-linger "$USER"
+          sudo systemctl start "user@$(id -u).service"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus" >> "$GITHUB_ENV"
+          sleep 3
+          XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user show-environment | head -3
+      - name: released grh
+        run: |
+          curl -fsSL -o grh.tgz https://github.com/greenharness/grh/releases/download/v0.16.15/grh-0.16.15-x86_64-unknown-linux-gnu.tar.gz
+          mkdir -p "$HOME/bin" grh-x && tar -xzf grh.tgz -C grh-x
+          find grh-x -name grh -type f -exec cp {} "$HOME/bin/grh" \;
+          "$HOME/bin/grh" --version
+      - name: grh install beacon-sender
+        env:
+          BEACON_SENDER_ENDPOINT: https://beacons.example
+        run: |
+          export PATH="$HOME/bin:$PATH"
+          grh install beacon-sender
+          systemctl --user is-active com.greenharness.beacon-sender.service
+          test -f "$HOME/.config/systemd/user/com.greenharness.beacon-sender.service"
+          test -f "$HOME/.local/state/beacon-sender/collector.yaml"
+          grep GREENBELAY_BEACONS "$HOME/.claude/settings.json"
+      - name: uninstall removes all three
+        run: |
+          export PATH="$HOME/bin:$PATH"
+          grh uninstall beacon-sender
+          ! systemctl --user is-active --quiet com.greenharness.beacon-sender.service
+          test ! -e "$HOME/.config/systemd/user/com.greenharness.beacon-sender.service"
+          test ! -e "$HOME/.local/state/beacon-sender"
+          ! grep -q GREENBELAY_BEACONS "$HOME/.claude/settings.json"
