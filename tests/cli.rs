@@ -1,6 +1,7 @@
-//! The binary end to end, in a temp HOME, with a fake `launchctl` and a fake
-//! `otelcol-contrib` on PATH, so nothing is downloaded and launchd is never
-//! touched. The install tests are macOS-only, as install is.
+//! The binary end to end, in a temp HOME, with a fake `launchctl`, a fake
+//! `systemctl` and a fake `otelcol-contrib` on PATH, so nothing is downloaded
+//! and no service manager is touched. The `macos` tests run on macOS, the
+//! `linux` ones on Linux.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -29,6 +30,16 @@ impl Fx {
             &bin.join("launchctl"),
             &format!(
                 "#!/bin/sh\nd={d}\necho \"$@\" >> \"$d/launchctl.log\"\nfor a; do last=$a; done\ncase \"$last\" in *beacon-relay*) s=.relay;; *) s=;; esac\ncase \"$1\" in\n  bootstrap) [ -n \"$FAKE_BOOTSTRAP_FAIL\" ] && {{ echo 'Bootstrap failed: 5' >&2; exit 5; }}; if [ -s \"$d/lag\" ] && [ \"$(cat \"$d/lag\")\" -gt 0 ]; then echo 'Bootstrap failed: 5: Input/output error' >&2; exit 5; fi; touch \"$d/loaded$s\";;\n  bootout) [ -n \"$FAKE_BOOTOUT_FAIL\" ] && exit 5; [ -f \"$d/loaded$s\" ] || exit 3; rm -f \"$d/loaded$s\"; [ -n \"$FAKE_BOOTOUT_LAG\" ] && echo \"$FAKE_BOOTOUT_LAG\" > \"$d/lag\";;\n  print) if [ -s \"$d/lag\" ]; then n=$(cat \"$d/lag\"); if [ \"$n\" -gt 0 ]; then echo $((n-1)) > \"$d/lag\"; exit 0; fi; fi; [ -f \"$d/loaded$s\" ] || exit 113;;\nesac\nexit 0\n",
+                d = fx.dir.path().display()
+            ),
+        );
+        // systemd stand-in: logs each call; enable --now marks the unit active,
+        // disable --now clears it; FAKE_ENABLE_FAIL and FAKE_NO_USER_MANAGER
+        // make enable and show-environment fail.
+        executable(
+            &bin.join("systemctl"),
+            &format!(
+                "#!/bin/sh\nd={d}\necho \"$@\" >> \"$d/systemctl.log\"\nshift\ncase \"$1\" in\n  show-environment) [ -n \"$FAKE_NO_USER_MANAGER\" ] && {{ echo 'Failed to connect to bus' >&2; exit 1; }};;\n  enable) [ -n \"$FAKE_ENABLE_FAIL\" ] && {{ echo 'Failed to enable unit' >&2; exit 1; }}; touch \"$d/active\";;\n  disable) rm -f \"$d/active\";;\n  is-active) [ -f \"$d/active\" ] || exit 3;;\nesac\nexit 0\n",
                 d = fx.dir.path().display()
             ),
         );
@@ -61,11 +72,9 @@ impl Fx {
         self.run(&["install", "--otelcol", otelcol.to_str().unwrap()], envs)
     }
 
-    #[cfg(target_os = "macos")]
     fn settings_path(&self) -> PathBuf {
         self.p("home/.claude/settings.json")
     }
-    #[cfg(target_os = "macos")]
     fn settings(&self) -> serde_json::Value {
         serde_json::from_str(&std::fs::read_to_string(self.settings_path()).unwrap()).unwrap()
     }
@@ -75,6 +84,10 @@ impl Fx {
     #[cfg(target_os = "macos")]
     fn plist(&self) -> PathBuf {
         self.p("home/Library/LaunchAgents/com.greenharness.beacon-sender.plist")
+    }
+    #[cfg(target_os = "linux")]
+    fn unit(&self) -> PathBuf {
+        self.p("home/.config/systemd/user/com.greenharness.beacon-sender.service")
     }
     fn status(&self) -> serde_json::Value {
         let o = self.run(&["status"], &[]);
@@ -445,15 +458,126 @@ mod macos {
 }
 
 #[cfg(target_os = "linux")]
-#[test]
-fn install_on_linux_refuses_and_writes_nothing() {
-    let fx = Fx::new();
-    let o = fx.install(EP);
-    assert_eq!(o.status.code(), Some(1));
-    assert!(
-        err(&o).contains("not supported on Linux yet (macOS only in 0.1.0); nothing was written")
-    );
-    assert!(!fx.state().exists());
-    assert_eq!(fx.status()["state"], "absent");
-    assert_eq!(fx.run(&["uninstall"], &[]).status.code(), Some(0));
+mod linux {
+    use super::*;
+
+    #[test]
+    fn install_writes_the_unit_the_config_and_the_settings() {
+        let fx = Fx::new();
+        std::fs::create_dir_all(fx.p("home/.claude")).unwrap();
+        std::fs::write(fx.settings_path(), r#"{"theme":"dark","env":{"KEEP":"1"}}"#).unwrap();
+        let o = fx.install(EP);
+        assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+        let config = std::fs::read_to_string(fx.state().join("collector.yaml")).unwrap();
+        assert!(config.contains("max_size: 2000"));
+        assert!(config.contains("https://beacons.example/v1/logs"));
+        assert!(!config.contains("47443"), "no relay on Linux");
+        let unit = std::fs::read_to_string(fx.unit()).unwrap();
+        assert!(unit.contains("ExecStart="), "{unit}");
+        assert!(unit.contains("--feature-gates=+stanza.synchronousLogEmitter"));
+        assert!(unit.contains("Restart=always"));
+        assert!(fx.p("active").exists(), "the unit is enabled and started");
+        let log = std::fs::read_to_string(fx.p("systemctl.log")).unwrap();
+        assert!(
+            log.contains("--user enable --now com.greenharness.beacon-sender.service"),
+            "{log}"
+        );
+        let s = fx.settings();
+        assert_eq!(s["theme"], "dark");
+        assert_eq!(s["env"]["KEEP"], "1");
+        assert_eq!(s["env"]["GREENBELAY_BEACONS"], "on");
+        assert_eq!(
+            s["env"]["GREENBELAY_BEACONS_ENDPOINT"],
+            "https://beacons.example"
+        );
+        assert!(err(&o).contains("systemd user unit"), "{}", err(&o));
+        assert!(o.stdout.is_empty());
+        let st = fx.status();
+        assert_eq!(st["state"], "present");
+        assert_eq!(st["agent"]["loaded"], true);
+        assert_eq!(st["relay"]["file"], false);
+    }
+
+    #[test]
+    fn a_second_install_leaves_the_settings_byte_identical() {
+        let fx = Fx::new();
+        assert_eq!(fx.install(EP).status.code(), Some(0));
+        let before = std::fs::read(fx.settings_path()).unwrap();
+        let o = fx.install(EP);
+        assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+        assert_eq!(std::fs::read(fx.settings_path()).unwrap(), before);
+        assert_eq!(fx.status()["state"], "present");
+    }
+
+    #[test]
+    fn uninstall_removes_all_three_and_keeps_foreign_keys() {
+        let fx = Fx::new();
+        std::fs::create_dir_all(fx.p("home/.claude")).unwrap();
+        std::fs::write(fx.settings_path(), r#"{"env":{"KEEP":"1"}}"#).unwrap();
+        assert_eq!(fx.install(EP).status.code(), Some(0));
+        let o = fx.run(&["uninstall"], &[]);
+        assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+        assert!(!fx.unit().exists());
+        assert!(!fx.state().exists());
+        assert!(!fx.p("active").exists());
+        assert_eq!(fx.settings(), serde_json::json!({"env":{"KEEP":"1"}}));
+        assert_eq!(fx.status()["state"], "absent");
+        let o = fx.run(&["uninstall"], &[]);
+        assert_eq!(o.status.code(), Some(0));
+        assert!(err(&o).contains("nothing installed"));
+    }
+
+    #[test]
+    fn the_relay_is_a_macos_thing() {
+        let fx = Fx::new();
+        let o = fx.install(&[
+            ("BEACON_SENDER_ENDPOINT", "https://beacons.example"),
+            ("BEACON_SENDER_RELAY", "on"),
+        ]);
+        assert_eq!(o.status.code(), Some(2));
+        assert!(err(&o).contains("macOS only"), "{}", err(&o));
+        assert!(!fx.state().exists());
+        // A LAN endpoint on Linux goes straight to the host.
+        let lan = [("BEACON_SENDER_ENDPOINT", "https://192.168.1.166")];
+        assert_eq!(fx.install(&lan).status.code(), Some(0));
+        let config = std::fs::read_to_string(fx.state().join("collector.yaml")).unwrap();
+        assert!(config.contains(r#"logs_endpoint: "https://192.168.1.166/v1/logs""#));
+    }
+
+    #[test]
+    fn no_user_manager_refuses_and_writes_nothing() {
+        let fx = Fx::new();
+        let mut env = EP.to_vec();
+        env.push(("FAKE_NO_USER_MANAGER", "1"));
+        let o = fx.install(&env);
+        assert_eq!(o.status.code(), Some(1));
+        assert!(err(&o).contains("systemd user manager"), "{}", err(&o));
+        assert!(err(&o).contains("nothing was written"));
+        assert!(!fx.state().exists());
+        assert!(!fx.unit().exists());
+        assert!(!fx.settings_path().exists());
+    }
+
+    #[test]
+    fn a_failure_at_the_unit_step_is_partial_and_a_rerun_repairs_it() {
+        let fx = Fx::new();
+        let mut env = EP.to_vec();
+        env.push(("FAKE_ENABLE_FAIL", "1"));
+        let o = fx.install(&env);
+        assert_eq!(o.status.code(), Some(1));
+        assert!(err(&o).contains("partial install"), "{}", err(&o));
+        assert!(!fx.settings_path().exists(), "settings are written last");
+        assert_eq!(fx.status()["state"], "partial");
+        let o = fx.install(EP);
+        assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+        assert_eq!(fx.status()["state"], "present");
+    }
+
+    #[test]
+    fn status_is_absent_with_nothing_installed() {
+        let fx = Fx::new();
+        let s = fx.status();
+        assert_eq!(s["state"], "absent");
+        assert_eq!(s["managed_conflict"], false);
+    }
 }

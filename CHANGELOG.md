@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.2.0
+
+- `install`, `uninstall` and `status` work on Linux (blue-factory t92). The
+  collector runs as the systemd user unit
+  `com.greenharness.beacon-sender.service` (`Restart=always`), enabled with
+  `systemctl --user enable --now`. otelcol-contrib 0.165.0 is pinned for
+  `linux_amd64` and `linux_arm64`. Managed settings are read from
+  `/etc/claude-code/`. There is no relay on Linux, and
+  `BEACON_SENDER_RELAY=on` is refused there. `install` refuses, with nothing
+  written, when the systemd user manager does not answer.
+
 ## v0.1.2
 
 - A LAN beacon host is reached through a relay (blue-factory t81). Under

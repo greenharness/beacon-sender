@@ -14,26 +14,42 @@ const RELEASES: &str =
     "https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download";
 
 /// The release asset suffix and its sha256, from the release's `.sha256`
-/// assets (both downloaded and checked on 2026-12-10).
-const PINS: &[(&str, &str, &str)] = &[
+/// assets (the macOS ones checked on 2026-12-10, the Linux ones on 2026-12-15, each
+/// by downloading the tarball and hashing it).
+const PINS: &[(&str, &str, &str, &str)] = &[
     (
+        "macos",
         "aarch64",
         "darwin_arm64",
         "f9a0ed310e9beeb0fabca9d9c24bd0d3467f6339e3207710dbd66a6adf1298f6",
     ),
     (
+        "macos",
         "x86_64",
         "darwin_amd64",
         "7d14e5c14bcb930d55f2bd5d3fbb3734be5fd2889698488e65e488efda5473c9",
+    ),
+    (
+        "linux",
+        "aarch64",
+        "linux_arm64",
+        "376420729c862230807bc89811d07d10031eaeca3f6481fe371a2bdcefd2c8fa",
+    ),
+    (
+        "linux",
+        "x86_64",
+        "linux_amd64",
+        "bd6e73d94bf3359ad6fac25529a8ee308adb9b0b8a0e8af034ed3891fbe5aa33",
     ),
 ];
 
 /// This machine's asset suffix and pin.
 pub fn pin() -> Result<(&'static str, &'static str), String> {
+    use std::env::consts::{ARCH, OS};
     PINS.iter()
-        .find(|(arch, _, _)| *arch == std::env::consts::ARCH)
-        .map(|(_, asset, sha)| (*asset, *sha))
-        .ok_or_else(|| format!("no otelcol-contrib pin for {}", std::env::consts::ARCH))
+        .find(|(os, arch, _, _)| *os == OS && *arch == ARCH)
+        .map(|(_, _, asset, sha)| (*asset, *sha))
+        .ok_or_else(|| format!("no otelcol-contrib pin for {OS} {ARCH}"))
 }
 
 pub fn sha256_of(path: &Path) -> Result<String, String> {
@@ -232,7 +248,7 @@ mod tests {
 
     #[test]
     fn every_pin_is_a_sha256() {
-        for (_, _, sha) in PINS {
+        for (_, _, _, sha) in PINS {
             assert_eq!(sha.len(), 64);
             assert!(sha.chars().all(|c| c.is_ascii_hexdigit()));
         }
