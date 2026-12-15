@@ -28,7 +28,7 @@ jobs:
           BEACON_SENDER_ENDPOINT: https://beacons.example
         run: |
           export PATH="$HOME/bin:$PATH"
-          grh install beacon-sender
+          grh install --yes beacon-sender
           systemctl --user is-active com.greenharness.beacon-sender.service
           test -f "$HOME/.config/systemd/user/com.greenharness.beacon-sender.service"
           test -f "$HOME/.local/state/beacon-sender/collector.yaml"
@@ -36,7 +36,7 @@ jobs:
       - name: uninstall removes all three
         run: |
           export PATH="$HOME/bin:$PATH"
-          grh uninstall beacon-sender
+          grh uninstall --yes beacon-sender
           if systemctl --user is-active --quiet com.greenharness.beacon-sender.service; then echo "still active"; exit 1; fi
           test ! -e "$HOME/.config/systemd/user/com.greenharness.beacon-sender.service"
           test ! -e "$HOME/.local/state/beacon-sender"
