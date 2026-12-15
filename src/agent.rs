@@ -228,7 +228,6 @@ pub fn unload(label: &str) -> Result<(), String> {
 pub fn load(plist: &Path, label: &str) -> Result<(), String> {
     unload(label)?;
     if cfg!(target_os = "linux") {
-        let _ = plist; // systemd reads the unit from its own search path
         let ran = systemctl(&["daemon-reload"])?;
         if !ran.ok() {
             return Err(format!(
@@ -237,13 +236,15 @@ pub fn load(plist: &Path, label: &str) -> Result<(), String> {
                 ran.stderr.trim()
             ));
         }
-        let ran = systemctl(&["enable", "--now", &unit(label)])?;
+        // The absolute path, not the name: the user manager has its own idea of
+        // HOME and XDG_CONFIG_HOME, and `enable <path>` links the file in.
+        let ran = systemctl(&["enable", "--now", &plist.to_string_lossy()])?;
         return if ran.ok() {
             Ok(())
         } else {
             Err(format!(
                 "systemctl --user enable --now {} exited {}: {}",
-                unit(label),
+                plist.display(),
                 ran.code,
                 ran.stderr.trim()
             ))

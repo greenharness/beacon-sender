@@ -479,7 +479,7 @@ mod linux {
         assert!(fx.p("active").exists(), "the unit is enabled and started");
         let log = std::fs::read_to_string(fx.p("systemctl.log")).unwrap();
         assert!(
-            log.contains("--user enable --now com.greenharness.beacon-sender.service"),
+            log.contains(&format!("--user enable --now {}", fx.unit().display())),
             "{log}"
         );
         let s = fx.settings();
