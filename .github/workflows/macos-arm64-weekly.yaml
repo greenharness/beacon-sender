@@ -1,0 +1,22 @@
+name: macOS arm64 weekly
+
+# Pull requests and main prove macOS on Intel, because GitHub often has no
+# arm64 machine free (decisions ADR-0123, `ci.macos-runner`). This finds what
+# only Apple Silicon shows. Advisory: no merge and no release waits for it.
+on:
+  schedule:
+    - cron: "13 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: tests (macOS arm64, advisory)
+    runs-on: macos-latest
+    continue-on-error: true
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test
