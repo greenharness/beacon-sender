@@ -1,3 +1,10 @@
+# The checks of a pull request and of main. `test` runs on both, so a push to
+# main can reuse the run of the merged pull request when it passed this very
+# tree (decisions ADR-0110, greensummit's `reuse`). `sign` then signs
+# `ci-main-rust`. `macos` always runs: reuse never skips it.
+#
+# Stop the reuse, after a red main on a reused gate:
+#   gh variable set CI_PR_PROOF_REUSE --body off -R greenharness/beacon-sender
 name: ci
 on:
   push:
@@ -7,14 +14,152 @@ on:
 permissions:
   contents: read
 jobs:
-  rust:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-15-intel]
-    runs-on: ${{ matrix.os }}
+  # No `name:`: the reuse step finds the pull request's run by the job id.
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      # What the reuse step reads: the merged pull request and its check runs.
+      actions: read
+      checks: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+
+      # Reuse is for `maintenance` alone (ADR-0110).
+      - id: mode
+        shell: bash
+        run: |
+          set -euo pipefail
+          # >>> greengate project mode (keep every copy identical)
+          gg_mode_read() {
+            local f t n
+            GG_MODE=maintenance
+            GG_KIND=absent
+            GG_CAUSE="no greengate.conf"
+            for f in greengate.conf amont.conf; do
+              if git cat-file -e "$1:$f" 2>/dev/null; then
+                if ! t=$(git show "$1:$f"); then
+                  GG_KIND=show-failed
+                  GG_CAUSE="git show $1:$f failed"
+                  return 0
+                fi
+                n=$(printf '%s\n' "$t" | tr -d '\r' | awk '{$1=$1} tolower($0) ~ /^set mode/ {print tolower($0)}')
+                case "$n" in
+                  "") GG_MODE=rnd; GG_KIND=default; GG_CAUSE="no set mode line in $f" ;;
+                  "set mode rnd") GG_MODE=rnd; GG_KIND=rnd; GG_CAUSE="$f declares rnd" ;;
+                  "set mode maintenance") GG_KIND=maintenance; GG_CAUSE="$f declares maintenance" ;;
+                  *) GG_KIND=invalid; GG_CAUSE="$f has an unknown or repeated set mode line" ;;
+                esac
+                return 0
+              fi
+            done
+          }
+          gg_mode() {
+            gg_mode_read "$1"
+            echo "$GG_MODE"
+            echo "gg_mode: $GG_CAUSE" >&2
+          }
+          # <<< greengate project mode
+          gg_mode_read HEAD
+          echo "mode=$GG_MODE" >> "$GITHUB_OUTPUT"
+          echo "mode: $GG_MODE ($GG_KIND: $GG_CAUSE)"
+
+      # The gate a pull request records and main asks for: the check commands
+      # and the tool versions, so another toolchain runs again. Keep the
+      # commands in step with the steps below.
+      - id: gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc_v=$(rustc --version) || rustc_v="unread in run $GITHUB_RUN_ID"
+          clippy_v=$(cargo clippy --version) || clippy_v="unread in run $GITHUB_RUN_ID"
+          echo "line=ci-main-rust=cargo fmt --all --check && cargo clippy --all-targets -- -D warnings && cargo test # $rustc_v, $clippy_v" >> "$GITHUB_OUTPUT"
+
+      # main only: the merged pull request's run of this job passed this very
+      # tree, so the checks below do not run again and `sign` signs them.
+      # Fail-open: any error or a timeout runs them.
+      - id: reuse
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.mode.outputs.mode == 'maintenance' && vars.CI_PR_PROOF_REUSE != 'off' }}
+        timeout-minutes: 2
+        continue-on-error: true
+        uses: greenharness/greensummit/reuse@7e00ef11a4cbc01c9c45738d7da7ea7f94f99984 # v2.1.0
+        with:
+          workflow: .github/workflows/ci.yaml
+          job: ${{ github.job }}
+          gates: ${{ steps.gate.outputs.line }}
+
+      - if: ${{ steps.reuse.outputs.reused != 'true' }}
+        run: cargo fmt --all --check
+      - if: ${{ steps.reuse.outputs.reused != 'true' }}
+        run: cargo clippy --all-targets -- -D warnings
+      - if: ${{ steps.reuse.outputs.reused != 'true' }}
+        run: cargo test
+
+      - name: Summary
+        if: ${{ !cancelled() }}
+        env:
+          REUSE: ${{ steps.reuse.outputs.summary }}
+          EVENT: ${{ github.event_name }}
+          SWITCH: ${{ vars.CI_PR_PROOF_REUSE }}
+          OUTCOME: ${{ steps.reuse.outcome }}
+        run: |
+          why="ran: reuse step $OUTCOME"
+          if [ "$EVENT" = pull_request ]; then why="ran: pull request"
+          elif [ "$SWITCH" = off ]; then why="ran: reuse is off (CI_PR_PROOF_REUSE)"
+          fi
+          echo "${REUSE:-$why}" >> "$GITHUB_STEP_SUMMARY"
+
+      # Last: what main may reuse. Only on success, only on a pull request.
+      - if: ${{ github.event_name == 'pull_request' && steps.mode.outputs.mode == 'maintenance' }}
+        uses: greenharness/greensummit/reuse@7e00ef11a4cbc01c9c45738d7da7ea7f94f99984 # v2.1.0
+        continue-on-error: true
+        with:
+          mode: record
+          gates: ${{ steps.gate.outputs.line }}
+
+  # Never reused: macOS-only code and tests do not run on ubuntu.
+  macos:
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+
+  # main only: sign the gate `ci-main-rust` ("main's `test` and `macos` jobs
+  # passed on this tree") as a greensummit note. Its own job, so the key never
+  # shares a runner with the tests. Secret ATTEST_SIGNING_KEY, public half the
+  # `ci@main` line in .github/allowed_signers.
+  sign:
+    needs: [test, macos]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # refs/notes/greensummit
+    steps:
+      - uses: actions/checkout@v4
+      - id: sign
+        uses: greenharness/greensummit/sign@7e00ef11a4cbc01c9c45738d7da7ea7f94f99984 # v2.1.0
+        with:
+          key: ${{ secrets.ATTEST_SIGNING_KEY }}
+          gates: ci-main-rust
+          producer: main-sign
+      - name: ci-main-rust reached origin
+        shell: bash
+        env:
+          STATUS: ${{ steps.sign.outputs.status }}
+        run: |
+          set -euo pipefail
+          case "$STATUS" in
+            pushed | already-present)
+              echo "ci-main-rust signed by ci@main for tree $(git rev-parse --short=7 'HEAD^{tree}'): $STATUS"
+              ;;
+            *)
+              echo "::error::ci-main-rust not signed (status: ${STATUS:-none})"
+              echo "next: check the secret ATTEST_SIGNING_KEY and its ci@main line in .github/allowed_signers, then re-run this job" >&2
+              exit 1
+              ;;
+          esac
