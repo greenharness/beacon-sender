@@ -1,5 +1,5 @@
 ---
-status: active
+status: done
 branch: prog/follow-ups/f543-beacon-sender-pr-reuse
 repos: [beacon-sender]
 adrs: [ADR-0110, ADR-0080]
@@ -74,7 +74,7 @@ code never runs on ubuntu; `contents: write`) signs `ci-main-rust` with the
 
 ### Phase 1: the workflow
 
-Touches `.github/workflows/ci.yaml` and `.github/allowed_signers`.
+Touches `.github/workflows/ci.yaml`, `.github/allowed_signers` and `AGENTS.md` (regenerated greengate block).
 
 Before merge the agent generates one ed25519 key in a subshell (`umask 077`,
 temp dir removed by `trap`), sets it with
@@ -85,12 +85,20 @@ main's branch protection and rulesets: a required `rust (ubuntu-latest)` or
 
 ## Verification
 
-- `actionlint` on the workflow: no output.
+- `actionlint .github/workflows/ci.yaml`: no output, exit 0 (observed on the final tree).
 - PR run: `test` runs the three checks and records the gate; `sign` is skipped.
 - Main push after an up-to-date merge: the summary says `reused test from run <id>`;
   fmt, clippy and test are skipped in `test`; `macos` runs all three; `sign` is
   green and `refs/notes/greensummit` on origin holds `ci-main-rust` for the tree.
 - `workflow_dispatch` on main: `test` runs all three checks.
+
+- Observed before the push: `gh secret list -R greenharness/beacon-sender` shows `ATTEST_SIGNING_KEY`; main has no branch protection (API 404) and no ruleset, so no required check is renamed.
+- The PR run, the main push and `greensummit explain` on the note are read in the PR and the ticket's Resolution.
+
+## Implementation review
+
+- implementation-review: approve-with-changes; plan verification and Phase 1's AGENTS.md line fixed here.
+- platform: approve-with-changes; macos `timeout-minutes: 30` and a sha-pinned checkout in `sign` fixed; delta approve.
 
 ## Your steps
 
